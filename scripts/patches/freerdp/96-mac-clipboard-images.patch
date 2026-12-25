@@ -537,10 +537,10 @@ index 0000000..50644c2
 +}
 diff --git a/client/SDL/SDL3/test/TestSDLClipMac.mm b/client/SDL/SDL3/test/TestSDLClipMac.mm
 new file mode 100644
-index 0000000..e3bc39f
+index 0000000..2f880ed
 --- /dev/null
 +++ b/client/SDL/SDL3/test/TestSDLClipMac.mm
-@@ -0,0 +1,345 @@
+@@ -0,0 +1,346 @@
 +/**
 + * FreeRDP: A Remote Desktop Protocol Implementation
 + * SDL Client: what Windows is offered and gets from the macOS clipboard
@@ -851,6 +851,7 @@ index 0000000..e3bc39f
 +{
 +	@autoreleasepool
 +	{
++		setvbuf(stdout, nullptr, _IOLBF, 0);
 +		SDL_SetMainReady();
 +		SDL_Window* window = nullptr;
 +		if (!SDL_Init(SDL_INIT_VIDEO) || !(window = SDL_CreateWindow("clipboard", 320, 200, 0)))

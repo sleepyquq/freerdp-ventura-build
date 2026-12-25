@@ -35,6 +35,19 @@ jobs:
           key: macos-dependencies-any
           restore-keys: macos-dependencies-
           fail-on-cache-miss: true
+      - uses: actions/cache@v4
+        with:
+          path: ~/ccache
+          key: diagnose-ccache-${{ github.run_id }}
+          restore-keys: diagnose-ccache-
+      - name: Compiler cache
+        run: |
+          brew install ccache > /dev/null 2>&1
+          echo "CCACHE_DIR=$HOME/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_NOHASHDIR=1" >> "$GITHUB_ENV"
+          echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+          echo "CMAKE_OBJC_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
       - name: SDL with all patches
         run: |
           set -euo pipefail
@@ -50,5 +63,9 @@ jobs:
           grep -E "sdl_clip.*warning|TestSDLClipMac.*warning" build.log | head
           export DYLD_FALLBACK_LIBRARY_PATH="$PREFIX/lib"
           for i in 1 2 3; do "$t/Testing/TestSDLClipMac" 2>&1 | tail -25; echo "rc=${PIPESTATUS[0]}"; done
+          if ! "$t/Testing/TestSDLClipMac" > /dev/null 2>&1; then
+            lldb -b -o "settings set target.env-vars DYLD_FALLBACK_LIBRARY_PATH=$PREFIX/lib" -o run -k "bt 40" -k quit "$t/Testing/TestSDLClipMac" 2>&1 | tail -60
+          fi
           screencapture -c -x && osascript -e 'clipboard info' || echo "no screen capture here"
 # 1798209987
+# 1798210388
