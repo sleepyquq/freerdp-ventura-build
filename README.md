@@ -36,16 +36,18 @@ The optional `scripts/native-rdp` launcher can be placed beside the extracted `F
 | `freerdp/90-nv12-default-and-memory-stats` | NV12 is the default, `FREERDP_VT_NV12=0` goes back to I420. The statistics show the footprint and what malloc uses and holds. |
 | `sdl/10-metal-staging-pool` | SDL's Metal renderer places the texture updates of a frame in one of at most two reused staging buffers. |
 | `sdl/20-mac-precise-scroll` | On macOS, converts AppKit precise scroll deltas into fractional RDP notches. Discrete mouse wheels retain upstream behavior. |
-| `sdl/30-mac-adaptive-scroll` | Adds a bounded speed-sensitive gain during contact, preserves native momentum, and resets on new gestures and cancellation. |
+| `sdl/30-mac-native-scroll` | Turns on the momentum of macOS, which SDL turns off by default, keeps a mostly straight gesture on its axis, and stops the momentum when Control, Option or Command is pressed. |
 
-The adaptive trackpad patch uses 60 local display points per RDP wheel notch
-at the low-speed gain of 1.0. The gain increases smoothly up to 1.45 as the
-delta-derived velocity rises from 150 to 1200 points/second. It uses AppKit's
-own decaying momentum events with the preceding gesture gain, without
-synthesizing momentum. A new gesture, inactivity, reversal or cancellation
-resets the curve. Set `NATIVERDP_SCROLL_POINTS_PER_NOTCH` to a number from 20
-through 400 before launch to tune the base distance. Larger values scroll
-less. Windows application wheel handling and remote DPI affect the result.
+Trackpad gestures keep the distance, acceleration and momentum macOS gives them. 80 local points make
+one RDP wheel notch, 100 pixels in a typical Chromium window, so that at 160% on a 2x display a page
+moves as far as in a local one. Set `NATIVERDP_SCROLL_POINTS_PER_NOTCH` to a number from 20 through 400
+before launch for another distance, larger values scroll less. `SDL_MAC_SCROLL_MOMENTUM=0` turns the
+momentum off again. Windows applications that only scroll by whole notches still move in steps.
+
+To see what a gesture consists of, set `NATIVERDP_SCROLL_TRACE` to the absolute path of a file. It gets the
+time, phase, distance and notches of the first 4000 scroll events, and nothing about the pointer,
+windows or keys.
+
 The isolated SDL workflow builds the pinned SDL revision with the Metal and
 trackpad patches for existing candidate clients.
 

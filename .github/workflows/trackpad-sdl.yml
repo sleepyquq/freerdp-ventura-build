@@ -24,7 +24,7 @@ jobs:
           git -C SDL checkout --detach FETCH_HEAD
           test "$(git -C SDL rev-parse HEAD)" = 7f3ae3d57459e59943a4ecfefc8f6277ec6bf540
           for patch in scripts/patches/sdl/*.patch; do git -C SDL apply "$PWD/$patch"; done
-      - name: Check adaptive scroll mapping
+      - name: Check trackpad gestures
         run: |
           set -euo pipefail
           clang -std=c11 -O2 -Wall -Wextra -Werror -I SDL/src/video/cocoa tests/trackpad_scroll.c -o trackpad-scroll-test
