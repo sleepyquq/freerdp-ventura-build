@@ -16,5 +16,7 @@ for nv12 in 0 1; do
 done
 echo "Merge and conversion of a full 2304x1440 update, by how it is cut up:"
 ./avc444_regions time || result=1
-FREERDP_VT_NV12=0 ./avc444_memory avc444_clip.bin | grep pictures || result=1
+for nv12 in 0 1; do
+    FREERDP_VT_NV12=$nv12 ./avc444_memory avc444_clip.bin | grep pictures || result=1
+done
 exit $result

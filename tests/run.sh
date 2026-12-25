@@ -32,7 +32,8 @@ upstream() {
 # virtual machine may lack a working encoder: a failure there is shown but does not stop the build.
 # On GitHub's Intel runner, FreeRDP 3.35.0 without the patches fails testEncodeAvc444v2Widths.
 h264() {
-    upstream TestFreeRDPCodecH264 > "$work/h264.log" 2>&1 && return 0
+    # its camera test reads the decoded picture as I420
+    FREERDP_VT_NV12=0 upstream TestFreeRDPCodecH264 > "$work/h264.log" 2>&1 && return 0
     cat "$work/h264.log"
     grep -E '^\[test[A-Za-z0-9]+\]' "$work/h264.log" | grep -vE ' skipping$| took ' > "$work/h264.txt"
     if [ -s "$work/h264.txt" ] && ! grep -qvE '^\[test(Encode|CameraEncode)' "$work/h264.txt"; then
@@ -77,7 +78,8 @@ check "Updates cut into pieces" "$work/regions"
 check "Decoded clip compared with the unpatched version" sequence
 check "Memory while decoding for a long time" "$work/memory" "$here/avc444_clip.bin"
 if [ "$(uname -s)" = Darwin ]; then
-    check "The same clip with FREERDP_VT_NV12=1" sequence FREERDP_VT_NV12=1
+    check "The same clip decoded to I420" sequence FREERDP_VT_NV12=0
+    check "Memory while decoding to I420" env FREERDP_VT_NV12=0 "$work/memory" "$here/avc444_clip.bin"
 fi
 
 if [ -n "$failed" ]; then

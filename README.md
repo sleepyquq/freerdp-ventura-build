@@ -29,11 +29,12 @@ The optional `scripts/native-rdp` launcher can be placed beside the extracted `F
 | `freerdp/20-avc444-avx2` | AVX2 versions of the AVC444 merge and the YUV to RGB conversion. The SSE4.1 versions used slow non-temporal masked stores. The output is identical byte for byte. |
 | `freerdp/30-avc444-convert-once` | A frame with a luma and a chroma picture is converted to RGB once instead of twice. |
 | `freerdp/40-sdl-frame-exchange` | Two desktop copies, so the UI uploads and presents without blocking the decoder. Updates far apart are uploaded separately. A 1:1 window skips one full screen render pass. |
-| `freerdp/50-videotoolbox-nv12-option` | Experiment, off by default: `FREERDP_VT_NV12=1` takes the decoder's NV12 output without a conversion to I420. |
+| `freerdp/50-videotoolbox-nv12-option` | Can take the decoder's NV12 output without a conversion to I420. |
 | `freerdp/60-graphics-thread` | Pictures are decoded on their own thread. Before, sound packets waited behind them on the thread all dynamic channels share. |
 | `freerdp/70-avc444-regions` | A server describes an update by up to thousands of rectangles, for example under scrolling text. They are joined first, then merged and converted in one pass by a few threads. Narrow blocks no longer use the slow masked stores. |
 | `freerdp/80-decoder-pool-and-queue-stats` | Objects the decoder autoreleases are freed after each picture. The statistics show the graphics queue and the pieces of each update, the log shows I420 or NV12. |
-| `sdl/10-metal-staging-pool` | SDL's Metal renderer reuses the staging memory for texture updates. |
+| `freerdp/90-nv12-default-and-memory-stats` | NV12 is the default, `FREERDP_VT_NV12=0` goes back to I420. The statistics show the footprint and what malloc uses and holds. |
+| `sdl/10-metal-staging-pool` | SDL's Metal renderer places the texture updates of a frame in one of at most three reused staging buffers. |
 | `sdl/20-mac-precise-scroll` | On macOS, converts AppKit precise scroll deltas into fractional RDP notches. Discrete mouse wheels retain upstream behavior. |
 
 The trackpad patch maps 80 local display points to one RDP wheel notch by
