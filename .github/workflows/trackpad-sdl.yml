@@ -16,7 +16,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch pinned SDL and apply both patches
+      - name: Fetch pinned SDL and apply all patches
         run: |
           set -euo pipefail
           git init SDL
@@ -24,10 +24,15 @@ jobs:
           git -C SDL checkout --detach FETCH_HEAD
           test "$(git -C SDL rev-parse HEAD)" = 7f3ae3d57459e59943a4ecfefc8f6277ec6bf540
           for patch in scripts/patches/sdl/*.patch; do git -C SDL apply "$PWD/$patch"; done
+      - name: Check adaptive scroll mapping
+        run: |
+          set -euo pipefail
+          clang -std=c11 -O2 -Wall -Wextra -Werror -I SDL/src/video/cocoa tests/trackpad_scroll.c -o trackpad-scroll-test
+          ./trackpad-scroll-test
       - name: Build Intel Ventura SDL
         run: |
           set -euo pipefail
-          cmake -GNinja -S SDL -B build-sdl -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_INSTALL_PREFIX="$PWD/install-sdl" -DSDL_TEST=OFF -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_STATIC_PIC=ON -DSDL_FRAMEWORK=OFF
+          cmake -GNinja -S SDL -B build-sdl -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_INSTALL_PREFIX="$PWD/install-sdl" -DSDL_TEST=OFF -DSDL_TESTS=OFF -DSDL_STATIC_PIC=ON -DCMAKE_SKIP_INSTALL_ALL_DEPENDENCY=ON -DCMAKE_VERBOSE_MAKEFILE=ON -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_BINDIR=bin -DCMAKE_INSTALL_DATADIR=share "-DCMAKE_IGNORE_PATH=/opt/local;/usr/local;/opt/homebrew;/Library;~/Library" "-DCMAKE_IGNORE_PREFIX_PATH=/opt/local;/usr/local;/opt/homebrew;/Library;~/Library"
           cmake --build build-sdl --parallel 4 > build.log 2>&1 || { tail -80 build.log; exit 1; }
           cmake --install build-sdl
           mkdir dist
