@@ -191,8 +191,8 @@ func run() throws {
     process.waitUntilExit()
     logger.wait()
     file.write(Data("exit \(process.terminationStatus)\n".utf8))
-    if process.terminationStatus != 0 && process.terminationStatus != 1 &&
-        process.terminationStatus != 2 && process.terminationStatus != 11 && process.terminationStatus != 12 {
+    // SDL FreeRDP returns 145 for a local disconnect (Right Shift+D).
+    if ![0, 1, 2, 11, 12, 145].contains(process.terminationStatus) {
         throw LaunchError.reason("连接已结束（\(process.terminationStatus)）。如需更新密码，请按住 Option 再次打开。")
     }
 }
