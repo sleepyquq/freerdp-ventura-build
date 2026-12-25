@@ -74,6 +74,34 @@ func record(_ stream: FileHandle, into file: FileHandle) {
     }
 }
 
+func commandOutput(_ path: String, _ args: [String]) throws -> String {
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: path)
+    task.arguments = args
+    let pipe = Pipe()
+    task.standardOutput = pipe
+    try task.run()
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    task.waitUntilExit()
+    guard task.terminationStatus == 0 else { throw LaunchError.reason("请确认 Tailscale 已连接。") }
+    return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+// Subnet destinations can also exist on the current Wi-Fi. Check the actual route before login.
+func requireTailscale(_ host: String) throws {
+    let ip = try commandOutput("/Applications/Tailscale.app/Contents/MacOS/Tailscale", ["ip", "-4"])
+    let route = try commandOutput("/sbin/route", ["-n", "get", host])
+    let fields = route.split(whereSeparator: { $0.isWhitespace })
+    guard !ip.isEmpty, let key = fields.firstIndex(of: "interface:"), key + 1 < fields.count,
+          fields[key + 1].hasPrefix("utun") else {
+        throw LaunchError.reason("目标未通过 Tailscale 路由，请先连接 Tailscale。")
+    }
+    let info = try commandOutput("/sbin/ifconfig", [String(fields[key + 1])])
+    guard info.contains("inet " + ip + " ") else {
+        throw LaunchError.reason("目标使用了其他网络接口，请检查 Tailscale 路由。")
+    }
+}
+
 func run() throws {
     let app = Bundle.main
     let arguments = CommandLine.arguments
@@ -101,18 +129,17 @@ func run() throws {
     let client = app.bundleURL.appendingPathComponent("Contents/Helpers/FreeRDP.app/Contents/MacOS/sdl-freerdp")
     let process = Process()
     process.executableURL = client
-    // Both addresses reach the same certificate-pinned PC. Keep its Keychain identity stable.
-    let lan = profile["RDPLocalAddress"] as? String
-    let usePrimary = selected == nil && NSEvent.modifierFlags.contains(.shift)
-    let destination = usePrimary ? host : (lan ?? host)
+    if app.object(forInfoDictionaryKey: "RDPRequireTailscale") as? Bool == true {
+        try requireTailscale(host)
+    }
     // Only the signed local configuration may bind different PCs to one Keychain item.
     let credentialHost = profile["RDPCredentialHost"] as? String ?? host
     let credentialAccount = profile["RDPCredentialAccount"] as? String ?? account
     if arguments.contains("--check") {
-        print(destination, credentialHost)
+        print(host, credentialHost)
         return
     }
-    var options = ["/v:" + destination, "/u:" + user, "/from-stdin:force",
+    var options = ["/v:" + host, "/u:" + user, "/from-stdin:force",
         "/cert:fingerprint:sha256:" + fingerprint, "/sec:nla", "/f", "/size:2304x1440",
         "/scale-desktop:160", "/scale-device:100", "-dynamic-resolution", "/multitransport:udp",
         "/gfx:AVC420,AVC444,thin-client:on", "/sound:sys:mac", "/audio-mode:0",
