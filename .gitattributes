@@ -5,3 +5,5 @@
 scripts/native-rdp text eol=lf
 awdl/*.plist text eol=lf
 awdl/*.c text eol=lf
+*.patch text eol=lf
+scripts/rdp text eol=lf
