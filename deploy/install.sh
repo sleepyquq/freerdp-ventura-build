@@ -83,7 +83,7 @@ for alias in s m p b; do
             plutil -insert "RDPProfiles.$alias.$key" -string "$value" "$plist"
             if [[ "$alias" == s ]]; then plutil -insert "$key" -string "$value" "$plist"; fi
         elif [[ "$key" == RDPHost || "$key" == RDPUser || "$key" == RDPCertificate ]] ||
-             plutil -extract "$alias.$key" xml1 -o /dev/null "$profiles" 2>/dev/null; then
+             plutil -extract "$alias.$key" xml1 -o /dev/null "$profiles" >/dev/null 2>&1; then
             echo "Missing or invalid key $key for profile $alias" >&2; exit 1
         fi
     done
@@ -91,7 +91,7 @@ for alias in s m p b; do
         if value=$(plutil -extract "$alias.$key" raw -expect bool "$profiles" 2>/dev/null); then
             plutil -insert "RDPProfiles.$alias.$key" -bool "$value" "$plist"
             if [[ "$alias" == s ]]; then plutil -insert "$key" -bool "$value" "$plist"; fi
-        elif plutil -extract "$alias.$key" xml1 -o /dev/null "$profiles" 2>/dev/null; then
+        elif plutil -extract "$alias.$key" xml1 -o /dev/null "$profiles" >/dev/null 2>&1; then
             echo "Invalid boolean $key for profile $alias" >&2; exit 1
         fi
     done
