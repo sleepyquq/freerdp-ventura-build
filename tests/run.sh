@@ -76,10 +76,10 @@ check "Upstream H.264 tests" h264
 check "Conversion compared with the generic C code" "$work/exact"
 check "Updates cut into pieces" "$work/regions"
 check "Decoded clip compared with the unpatched version" sequence
-check "Memory while decoding for a long time" "$work/memory" "$here/avc444_clip.bin"
+check "Memory while decoding for a long time" "$work/memory" "$here/avc444_large.bin" 2304 1440 3
 if [ "$(uname -s)" = Darwin ]; then
     check "The same clip decoded to I420" sequence FREERDP_VT_NV12=0
-    check "Memory while decoding to I420" env FREERDP_VT_NV12=0 "$work/memory" "$here/avc444_clip.bin"
+    check "Memory while decoding to I420" env FREERDP_VT_NV12=0 "$work/memory" "$here/avc444_large.bin" 2304 1440 3
 fi
 
 if [ -n "$failed" ]; then

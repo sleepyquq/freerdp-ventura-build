@@ -1,4 +1,4 @@
-name: Reproduce the memory growth
+name: Where the Metal updates hang
 on:
   push:
     branches: ['claude/**']
@@ -7,28 +7,19 @@ permissions:
   contents: read
 jobs:
   metal:
-    name: SDL Metal uploads
     runs-on: macos-15-intel
-    timeout-minutes: 25
+    timeout-minutes: 15
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
     steps:
       - uses: actions/checkout@v4
-      - name: Build SDL without and with the patches
-        run: |
+      - run: |
           set -euo pipefail
-          git clone --quiet --depth 1 -b release-3.2.28 https://github.com/libsdl-org/SDL.git plain
-          cp -R plain patched
-          git -C patched apply "$PWD/tests/old-pool.patch"
-          for name in plain patched; do
-            cmake -GNinja -S "$name" -B "build-$name" -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF > /dev/null
-            cmake --build "build-$name" > "build-$name.log" 2>&1 || { tail -40 "build-$name.log"; exit 1; }
-            flags=(-O2 -Wall -I "$name/include" -L "build-$name" -lSDL3 "-Wl,-rpath,$PWD/build-$name")
-            clang tests/metal_upload.c "${flags[@]}" -o "upload-$name"
-            clang -fobjc-arc tests/metal_memory.m "${flags[@]}" -framework Foundation -framework Metal -framework QuartzCore -o "memory-$name"
-          done
-      - name: Memory of texture updates
-        run: |
-          set -euo pipefail
-          echo "== plain"; ./memory-plain report
-          echo "== patched"; ./memory-patched report
+          git clone --quiet --depth 1 -b release-3.2.28 https://github.com/libsdl-org/SDL.git SDL
+          for patch in scripts/patches/sdl/*.patch; do git -C SDL apply "$PWD/$patch"; done
+          cmake -GNinja -S SDL -B b -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF > /dev/null
+          cmake --build b > b.log 2>&1 || { tail -40 b.log; exit 1; }
+          clang -g -fobjc-arc tests/metal_memory.m -O2 -I SDL/include -L b -lSDL3 "-Wl,-rpath,$PWD/b" -framework Foundation -framework Metal -framework QuartzCore -o memory
+          ./memory report & pid=$!
+          for i in $(seq 1 12); do sleep 5; kill -0 $pid 2>/dev/null || break; done
+          if kill -0 $pid 2>/dev/null; then echo "== still running"; sample $pid 2 -file s.txt > /dev/null 2>&1; grep -n "Thread_" s.txt | head -20; sed -n '/Call graph/,/Total number/p' s.txt | head -150; kill -9 $pid; fi

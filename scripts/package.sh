@@ -63,7 +63,7 @@ for name in sequence regions memory; do
         -Wl,-rpath,@loader_path/../FreeRDP.app/Contents/Frameworks -o "$stage/verify/avc444_$name"
     codesign --force --sign - "$stage/verify/avc444_$name"
 done
-cp tests/avc444_clip.bin tests/avc444_expected.txt tests/verify-mac.sh "$stage/verify/"
+cp tests/avc444_clip.bin tests/avc444_large.bin tests/avc444_expected.txt tests/verify-mac.sh "$stage/verify/"
 bash "$stage/verify/verify-mac.sh"
 
 "$client" /buildconfig > "$stage/buildconfig.txt" 2>&1

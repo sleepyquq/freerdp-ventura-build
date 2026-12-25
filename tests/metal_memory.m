@@ -62,6 +62,7 @@ static void print_memory(const char* phase, id<MTLDevice> device, int frames)
 
 int main(int argc, char* argv[])
 {
+	setvbuf(stdout, NULL, _IOLBF, 0);
 	const bool report = (argc > 1) && (strcmp(argv[1], "report") == 0);
 	SDL_Window* window = NULL;
 	SDL_Renderer* renderer = NULL;
