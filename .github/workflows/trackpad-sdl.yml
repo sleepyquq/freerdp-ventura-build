@@ -1,0 +1,53 @@
+name: Build isolated NativeRDP trackpad SDL library
+on:
+  push:
+    branches: ['fix/macos-trackpad-scroll']
+    paths:
+      - 'scripts/patches/sdl/**'
+      - '.github/workflows/trackpad-sdl.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned SDL and apply both patches
+        run: |
+          set -euo pipefail
+          git init SDL
+          git -C SDL fetch --depth=1 https://github.com/libsdl-org/SDL.git 7f3ae3d57459e59943a4ecfefc8f6277ec6bf540
+          git -C SDL checkout --detach FETCH_HEAD
+          test "$(git -C SDL rev-parse HEAD)" = 7f3ae3d57459e59943a4ecfefc8f6277ec6bf540
+          for patch in scripts/patches/sdl/*.patch; do git -C SDL apply "$PWD/$patch"; done
+      - name: Build Intel Ventura SDL
+        run: |
+          set -euo pipefail
+          cmake -GNinja -S SDL -B build-sdl -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_INSTALL_PREFIX="$PWD/install-sdl" -DSDL_TEST=OFF -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_STATIC_PIC=ON -DSDL_FRAMEWORK=OFF
+          cmake --build build-sdl --parallel 4 > build.log 2>&1 || { tail -80 build.log; exit 1; }
+          cmake --install build-sdl
+          mkdir dist
+          cp -L install-sdl/lib/libSDL3.0.dylib dist/libSDL3.0.dylib
+          install_name_tool -id @rpath/libSDL3.0.dylib dist/libSDL3.0.dylib
+          test "$(lipo -archs dist/libSDL3.0.dylib)" = x86_64
+          otool -l dist/libSDL3.0.dylib | grep -A4 LC_BUILD_VERSION
+          otool -L dist/libSDL3.0.dylib
+          if otool -L dist/libSDL3.0.dylib | tail -n +2 | grep -E '^[[:space:]]+/(opt|usr/local|Users)/'; then exit 1; fi
+          codesign -f -s - dist/libSDL3.0.dylib
+          codesign --verify --strict dist/libSDL3.0.dylib
+      - name: Check retained Metal renderer behavior
+        run: |
+          set -euo pipefail
+          clang -O2 -Wall -I SDL/include tests/metal_upload.c dist/libSDL3.0.dylib -Wl,-rpath,"$PWD/dist" -o metal-upload-test
+          ./metal-upload-test
+          (cd dist && shasum -a 256 libSDL3.0.dylib > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NativeRDP-SDL-Trackpad-Intel
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30

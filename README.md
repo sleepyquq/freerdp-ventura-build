@@ -34,6 +34,16 @@ The optional `scripts/native-rdp` launcher can be placed beside the extracted `F
 | `freerdp/70-avc444-regions` | A server describes an update by up to thousands of rectangles, for example under scrolling text. They are joined first, then merged and converted in one pass by a few threads. Narrow blocks no longer use the slow masked stores. |
 | `freerdp/80-decoder-pool-and-queue-stats` | Objects the decoder autoreleases are freed after each picture. The statistics show the graphics queue and the pieces of each update, the log shows I420 or NV12. |
 | `sdl/10-metal-staging-pool` | SDL's Metal renderer reuses the staging memory for texture updates. |
+| `sdl/20-mac-precise-scroll` | On macOS, converts AppKit precise scroll deltas into fractional RDP notches. Discrete mouse wheels retain upstream behavior. |
+
+The trackpad patch maps 80 local display points to one RDP wheel notch by
+default, matching typical Chromium scroll distance at 160% remote desktop
+scale on a 2x Retina display. Set `NATIVERDP_SCROLL_POINTS_PER_NOTCH` to a
+number from 20 through 400 before launch to adjust the continuous gesture
+distance. Larger values scroll less. Windows application wheel handling,
+local momentum preferences and remote DPI can affect the observed distance.
+The isolated SDL workflow builds the pinned SDL revision with the Metal and
+trackpad patches for existing candidate clients.
 
 Run the workflow with the variant `candidate` for all patches, or `baseline` for the snapshot with the timing summary only. The candidate build runs `tests/run.sh` first and publishes nothing if a test fails. The dependencies are kept between builds, so only the first build after a change to them takes about 20 minutes.
 
