@@ -31,9 +31,13 @@ The optional `scripts/native-rdp` launcher can be placed beside the extracted `F
 | `freerdp/40-sdl-frame-exchange` | Two desktop copies, so the UI uploads and presents without blocking the decoder. Updates far apart are uploaded separately. A 1:1 window skips one full screen render pass. |
 | `freerdp/50-videotoolbox-nv12-option` | Experiment, off by default: `FREERDP_VT_NV12=1` takes the decoder's NV12 output without a conversion to I420. |
 | `freerdp/60-graphics-thread` | Pictures are decoded on their own thread. Before, sound packets waited behind them on the thread all dynamic channels share. |
+| `freerdp/70-avc444-regions` | A server describes an update by up to thousands of rectangles, for example under scrolling text. They are joined first, then merged and converted in one pass by a few threads. Narrow blocks no longer use the slow masked stores. |
+| `freerdp/80-decoder-pool-and-queue-stats` | Objects the decoder autoreleases are freed after each picture. The statistics show the graphics queue and the pieces of each update, the log shows I420 or NV12. |
 | `sdl/10-metal-staging-pool` | SDL's Metal renderer reuses the staging memory for texture updates. |
 
 Run the workflow with the variant `candidate` for all patches, or `baseline` for the snapshot with the timing summary only. The candidate build runs `tests/run.sh` first and publishes nothing if a test fails. The dependencies are kept between builds, so only the first build after a change to them takes about 20 minutes.
+
+`verify/verify-mac.sh` in the package checks the decoder and the conversion of the Mac it runs on, without a connection: every picture of a clip has to equal that of the unpatched version, with I420 and with NV12.
 
 To compare both on a Mac, set `FREERDP_PERF_STATS` to a file. Every 10 seconds the client appends counts and percentiles of the decoding, conversion, upload, present and sound times with the CPU usage of the process. It never writes addresses, accounts, pictures or sound. The launcher passes its environment on to the client:
 
