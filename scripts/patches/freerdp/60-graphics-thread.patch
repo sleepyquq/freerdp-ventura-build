@@ -196,10 +196,10 @@ index f270ccc..7b9c061 100644
 +set_property(TARGET TestRdpgfxWorker PROPERTY FOLDER "FreeRDP/Channels/Test")
 diff --git a/channels/rdpgfx/client/test/TestRdpgfxWorker.c b/channels/rdpgfx/client/test/TestRdpgfxWorker.c
 new file mode 100644
-index 0000000..374180b
+index 0000000..17fdf58
 --- /dev/null
 +++ b/channels/rdpgfx/client/test/TestRdpgfxWorker.c
-@@ -0,0 +1,302 @@
+@@ -0,0 +1,303 @@
 +/**
 + * FreeRDP: A Remote Desktop Protocol Implementation
 + * Tests that slow pictures do not block the thread all dynamic channels share
@@ -449,7 +449,8 @@ index 0000000..374180b
 +	EXPECT(freerdp_abort_connect_context(context), "disconnect");
 +	const UINT64 start = GetTickCount64();
 +	EXPECT(callback->OnClose(callback) == CHANNEL_RC_OK, "close");
-+	EXPECT(GetTickCount64() - start < 4 * FRAME_MS, "a disconnect does not wait for the backlog");
++	EXPECT(GetTickCount64() - start < FRAMES * FRAME_MS / 2,
++	       "a disconnect does not wait for the backlog");
 +	return TRUE;
 +}
 +

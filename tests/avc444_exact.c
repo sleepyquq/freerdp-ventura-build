@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <winpr/sysinfo.h>
+
 #include <freerdp/codec/color.h>
 #include <freerdp/primitives.h>
 
@@ -161,6 +163,37 @@ static BOOL testColours(primitives_t* generic, primitives_t* fast)
 	return TRUE;
 }
 
+/* The conversion of a full 2304x1440 picture on one core */
+static double milliseconds(primitives_t* prims)
+{
+	enum
+	{
+		WIDTH = 2304,
+		HEIGHT = 1440,
+		ROUNDS = 40
+	};
+	const size_t size = (size_t)WIDTH * HEIGHT;
+	const UINT32 step[3] = { WIDTH, WIDTH, WIDTH };
+	const prim_size_t roi = { WIDTH, HEIGHT };
+	BYTE* planes = noise(3 * size, 2);
+	BYTE* rgb = noise(4 * size, 2);
+	double result = -1.0;
+	if (planes && rgb)
+	{
+		const BYTE* src[3] = { planes, planes + size, planes + 2 * size };
+		pstatus_t rc = PRIMITIVES_SUCCESS;
+		const UINT64 start = winpr_GetTickCount64NS();
+		for (int x = 0; x < ROUNDS; x++)
+			rc |=
+			    prims->YUV444ToRGB_8u_P3AC4R(src, step, rgb, WIDTH * 4, PIXEL_FORMAT_BGRX32, &roi);
+		if (rc == PRIMITIVES_SUCCESS)
+			result = (double)(winpr_GetTickCount64NS() - start) / 1e6 / ROUNDS;
+	}
+	free(planes);
+	free(rgb);
+	return result;
+}
+
 int main(void)
 {
 	primitives_t* generic = primitives_get_by_type(PRIMITIVES_PURE_SOFT);
@@ -173,5 +206,8 @@ int main(void)
 	if (!testRegions(generic, fast, 6000) || !testColours(generic, fast))
 		return 1;
 	printf("ok: 6000 random regions and all 16777216 colours are identical\n");
+	printf("AVX2 %s, YUV444 to RGB at 2304x1440: %.2f ms, generic C %.2f ms\n",
+	       IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE) ? "in use" : "NOT available",
+	       milliseconds(fast), milliseconds(generic));
 	return 0;
 }

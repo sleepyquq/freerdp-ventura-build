@@ -1,36 +1,71 @@
 #!/usr/bin/env bash
 # run.sh BUILD SOURCE [PREFIX]
-# Builds and runs the tests of the patches in a FreeRDP build configured with BUILD_TESTING=ON.
-set -euo pipefail
+# Builds and runs the tests of the patches. BUILD is a FreeRDP build of SOURCE configured with
+# BUILD_TESTING and BUILD_TESTING_INTERNAL, PREFIX has the libraries it uses. The remaining tests
+# also run after a failure, so that one run shows everything that is wrong.
+set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 build="$1"
 source="$2"
 prefix="${3:-}"
 work="$(mktemp -d "${TMPDIR:-/tmp}/freerdp-tests.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
+failed=""
 
-echo "== Upstream and patch tests"
+check() {
+    local name="$1"
+    shift
+    echo "== $name"
+    if "$@"; then
+        echo "-- passed: $name"
+    else
+        echo "-- FAILED: $name"
+        failed="$failed  $name"$'\n'
+    fi
+}
+
+upstream() {
+    ctest --test-dir "$build" --output-on-failure --timeout 120 -R "^($1)\$"
+}
+
+# Decodes the clip and compares every frame with FreeRDP 3.35.0 without the patches
+sequence() {
+    env "$@" "$work/sequence" decode "$here/avc444_clip.bin" > "$work/sequence.log" 2>&1
+    grep '^layout' "$work/sequence.log" > "$work/frames.txt"
+    if ! diff "$here/avc444_expected.txt" "$work/frames.txt" > "$work/frames.diff"; then
+        echo "$(grep -c '^>' "$work/frames.diff") of $(wc -l < "$here/avc444_expected.txt") frames differ"
+        head -6 "$work/frames.diff"
+        grep -v '^layout' "$work/sequence.log" | tail -15
+        return 1
+    fi
+    echo "$(wc -l < "$work/frames.txt") frames are identical"
+}
+
+echo "== Build the tests"
 cmake --build "$build" --target TestFreeRDPCodec TestPrimitives TestSDLFrameExchange TestRdpgfxWorker > "$work/build.log" 2>&1 ||
     { grep -E 'error|FAILED' -A5 "$work/build.log" | head -60; exit 1; }
-ctest --test-dir "$build" --output-on-failure --timeout 120 \
-    -R '^(TestFreeRDPCodecH264|TestPrimitivesYUV|TestSDLFrameExchange|TestRdpgfxWorker)$'
-
 flags=(-O2 -Wno-deprecated-declarations -I"$source/include" -I"$source/winpr/include"
     -I"$build/include" -I"$build/winpr/include" -L"$build/libfreerdp" -L"$build/winpr/libwinpr"
     -lfreerdp3 -lwinpr3 "-Wl,-rpath,$build/libfreerdp" "-Wl,-rpath,$build/winpr/libwinpr")
-if [ -n "$prefix" ]; then flags+=("-Wl,-rpath,$prefix/lib"); fi
-
-echo "== Exact AVC444 conversion"
-"${CC:-cc}" "$here/avc444_exact.c" "${flags[@]}" -o "$work/exact"
-"$work/exact"
-
-echo "== AVC444 sequence"
-"${CC:-cc}" "$here/avc444_sequence.c" "${flags[@]}" -o "$work/sequence"
-"$work/sequence" encode "$work/clip" > "$work/encode.log" 2>&1 || { tail -20 "$work/encode.log"; exit 1; }
-"$work/sequence" decode "$work/clip" > "$work/i420.txt"
-if [ "$(uname -s)" = Darwin ]; then
-    echo "== The same clip decoded to NV12"
-    FREERDP_VT_NV12=1 "$work/sequence" decode "$work/clip" > "$work/nv12.txt"
-    cmp <(grep '^layout' "$work/i420.txt") <(grep '^layout' "$work/nv12.txt")
+if [ -n "$prefix" ]; then
+    flags+=("-Wl,-rpath,$prefix/lib")
+    export DYLD_FALLBACK_LIBRARY_PATH="$prefix/lib"
 fi
-grep -c '^layout' "$work/i420.txt"
+for name in exact sequence; do
+    "${CC:-cc}" "$here/avc444_$name.c" "${flags[@]}" -o "$work/$name" || exit 1
+done
+
+check "Frames handed to the UI, pictures decoded on their own thread" upstream 'TestSDLFrameExchange|TestRdpgfxWorker'
+check "Upstream conversion tests" upstream TestPrimitivesYUV
+check "Upstream H.264 tests" upstream TestFreeRDPCodecH264
+check "Conversion compared with the generic C code" "$work/exact"
+check "Decoded clip compared with the unpatched version" sequence
+if [ "$(uname -s)" = Darwin ]; then
+    check "The same clip with FREERDP_VT_NV12=1" sequence FREERDP_VT_NV12=1
+fi
+
+if [ -n "$failed" ]; then
+    printf 'Failed:\n%s' "$failed"
+    exit 1
+fi
+echo "All tests passed"

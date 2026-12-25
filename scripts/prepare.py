@@ -71,7 +71,7 @@ if candidate:
     run = shlex.quote(str(repository / "tests/run.sh"))
     script = replace_once(
         script, "cmake --install freerdp\n",
-        f'cmake --install freerdp\n\n{tests} \\\n  -DBUILD_TESTING=ON\n'
+        f'cmake --install freerdp\n\n{tests} \\\n  -DBUILD_TESTING=ON -DBUILD_TESTING_INTERNAL=ON\n'
         f'bash {run} "$BUILD/freerdp-tests" "$SCRIPT_PATH/.." "$INSTALL"\n')
 path.write_text(script)
 

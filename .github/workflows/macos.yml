@@ -33,6 +33,7 @@ jobs:
             command -v "$tool"
           done
       - name: Fetch pinned FreeRDP source and configure build
+        id: source
         run: |
           set -euo pipefail
           git init upstream
@@ -43,16 +44,45 @@ jobs:
           bash scripts/apply-patches.sh upstream "$VARIANT"
           python3 scripts/prepare.py upstream/scripts/bundle-mac-os.sh "$VARIANT"
           bash -n upstream/scripts/bundle-mac-os.sh
-      - name: Build native client and dependencies
+          prefix="$PWD/upstream/build-macos/install/MacFreeRDP.app/Contents"
+          echo "PKG_CONFIG_LIBDIR=$prefix/lib/pkgconfig:$prefix/share/pkgconfig" >> "$GITHUB_ENV"
+          # The bundler builds the dependencies first. They only change with that part of it, the
+          # SDL patch or the compiler.
+          {
+            sed '/^if \[ \$BUILD_DEPS_ONLY -ne 0 \]/q' upstream/scripts/bundle-mac-os.sh
+            cat scripts/patches/sdl/*.patch scripts/collect-notices.sh
+            xcodebuild -version
+          } | shasum -a 256 | sed 's/ .*//; s/^/dependencies=macos-dependencies-/' >> "$GITHUB_OUTPUT"
+      - name: Restore the dependencies of an earlier build
+        id: dependencies
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            upstream/build-macos/install
+            upstream/build-macos/notices
+          key: ${{ steps.source.outputs.dependencies }}
+      - name: Build the dependencies
+        if: steps.dependencies.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          prefix="$PWD/upstream/build-macos/install/MacFreeRDP.app/Contents"
-          export PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig:$prefix/share/pkgconfig"
-          bash upstream/scripts/bundle-mac-os.sh --arch x86_64 --target 13.0
+          bash upstream/scripts/bundle-mac-os.sh --arch x86_64 --target 13.0 --build-deps-only
+          bash scripts/collect-notices.sh upstream/build-macos/notices upstream/build-macos/src/*
+      - name: Keep the dependencies for later builds
+        if: steps.dependencies.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            upstream/build-macos/install
+            upstream/build-macos/notices
+          key: ${{ steps.source.outputs.dependencies }}
+      - name: Build the client and test the patches
+        run: |
+          set -euo pipefail
+          bash upstream/scripts/bundle-mac-os.sh --arch x86_64 --target 13.0 --no-deps
       - name: Verify and package
         run: |
           set -euo pipefail
-          bash scripts/package.sh upstream dist
+          bash scripts/package.sh upstream dist "$VARIANT"
       - uses: actions/upload-artifact@v4
         with:
           name: FreeRDP-Ventura-x86_64-${{ env.VARIANT }}

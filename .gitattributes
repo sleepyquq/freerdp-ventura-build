@@ -4,3 +4,6 @@
 *.md text eol=lf
 scripts/native-rdp text eol=lf
 *.patch text eol=lf
+*.bin binary
+*.c text eol=lf
+*.txt text eol=lf

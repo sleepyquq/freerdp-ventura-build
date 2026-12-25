@@ -1,20 +1,22 @@
 /* avc444_sequence encode FILE | decode FILE
- * Encodes a moving picture as AVC444 v1 and v2, and prints a hash of every decoded frame for
- * several layouts of updated regions. Two decoders are equivalent if they print the same. The time
- * spent goes to stderr. */
+ *
+ * decode prints a hash of every decoded frame of a clip for several layouts of updated regions. The
+ * result of an H.264 decoder is defined bit by bit, so every decoder and every version of the
+ * conversion has to print the same. avc444_expected.txt has the output of FreeRDP 3.35.0 without
+ * the patches for avc444_clip.bin.
+ *
+ * encode made that clip, a moving picture as AVC444 v1 and v2. It needs a build with an encoder. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include <winpr/sysinfo.h>
-
 #include <freerdp/codec/color.h>
 #include <freerdp/codec/h264.h>
 
-#define WIDTH 1280u
-#define HEIGHT 720u
-#define FRAMES 16
-#define LAYOUTS 6
+#define WIDTH 640u
+#define HEIGHT 384u
+#define FRAMES 8
+#define LAYOUTS 7
 
 typedef struct
 {
@@ -30,17 +32,25 @@ static UINT64 hash(const BYTE* data, size_t size)
 	return h;
 }
 
+/* Moving stripes and small shapes in full colours over a slow gradient: hard colour edges are what
+ * AVC444 is for, and what the chroma filter of the conversion depends on. */
 static void draw(BYTE* image, UINT32 frame)
 {
+	static const BYTE colours[6][3] = { { 255, 32, 0 },  { 0, 200, 40 },  { 24, 24, 232 },
+		                                { 255, 255, 0 }, { 200, 0, 200 }, { 16, 16, 16 } };
 	for (UINT32 y = 0; y < HEIGHT; y++)
 	{
 		for (UINT32 x = 0; x < WIDTH; x++)
 		{
 			BYTE* p = &image[(y * WIDTH + x) * 4];
-			const UINT32 c = ((x + 5 * frame) / 7 + (y + 3 * frame) / 5) % 6;
-			p[0] = (BYTE)((c & 1) ? 255 - frame * 3 : x * 255 / WIDTH);
-			p[1] = (BYTE)((c & 2) ? 200 : y * 255 / HEIGHT);
-			p[2] = (BYTE)((c & 4) ? 255 : (x ^ y) + frame);
+			const UINT32 sx = x + 6 * frame;
+			const UINT32 sy = y + 4 * frame;
+			const BOOL stripe = (sx / 23) % 5 == 0;
+			const BOOL shape = ((sx / 3 * 7 + sy / 3 * 11) % 13 < 3) && ((sy / 24) % 3 == 1);
+			const BYTE* c = colours[(sx / 115 + sy / 72) % 6];
+			p[0] = (stripe || shape) ? c[0] : (BYTE)(96 + x * 96 / WIDTH);
+			p[1] = (stripe || shape) ? c[1] : (BYTE)(160 - y * 64 / HEIGHT);
+			p[2] = (stripe || shape) ? c[2] : (BYTE)(128 + frame);
 			p[3] = 0;
 		}
 	}
@@ -90,19 +100,24 @@ static int decode(FILE* file, BYTE* image, int layout)
 	const RECTANGLE_16 part = { 0, 0, WIDTH / 2 + 48, HEIGHT };
 	const RECTANGLE_16 crossing[] = { { 0, 0, WIDTH / 2 + 32, HEIGHT },
 		                              { WIDTH / 2, 0, WIDTH, HEIGHT } };
+	/* the regions of the first and of the second picture of a frame, and whether each picture comes
+	 * in an update of its own, as servers send them while the screen moves */
 	const struct
 	{
 		const RECTANGLE_16* rects[2];
 		UINT32 count[2];
+		BOOL separate;
 	} layouts[LAYOUTS] = {
-		{ { &full, &full }, { 1, 1 } },       { { quarters, &full }, { 4, 1 } },
-		{ { quarters, quarters }, { 4, 4 } }, { { inside, quarters }, { 2, 4 } },
-		{ { &full, &part }, { 1, 1 } },       { { quarters, crossing }, { 4, 2 } }
+		{ { &full, &full }, { 1, 1 }, FALSE },       { { quarters, &full }, { 4, 1 }, FALSE },
+		{ { quarters, quarters }, { 4, 4 }, FALSE }, { { inside, quarters }, { 2, 4 }, FALSE },
+		{ { &full, &part }, { 1, 1 }, FALSE },       { { quarters, crossing }, { 4, 2 }, FALSE },
+		{ { &full, quarters }, { 1, 4 }, TRUE }
 	};
+	const RECTANGLE_16* const* rects = layouts[layout].rects;
+	const UINT32* count = layouts[layout].count;
 
 	for (int version = 1; version <= 2; version++)
 	{
-		UINT64 spent = 0;
 		H264_CONTEXT* h264 = h264_context_new(FALSE);
 		if (!h264 || !h264_context_reset(h264, WIDTH, HEIGHT))
 			return 1;
@@ -112,31 +127,37 @@ static int decode(FILE* file, BYTE* image, int layout)
 			FRAME_HEADER header = { 0 };
 			if (fread(&header, sizeof(header), 1, file) != 1)
 				return 1;
-			BYTE* data[2] = { malloc(header.size[0] + 64ull), malloc(header.size[1] + 64ull) };
+			/* decoders may read a little beyond the end */
+			BYTE* data[2] = { calloc(1, header.size[0] + 64ull),
+				              calloc(1, header.size[1] + 64ull) };
 			if (!data[0] || !data[1] ||
 			    (fread(data[0], 1, header.size[0], file) != header.size[0]) ||
 			    (fread(data[1], 1, header.size[1], file) != header.size[1]))
 				return 1;
-			const UINT64 start = winpr_GetTickCount64NS();
-			const INT32 rc = avc444_decompress(
-			    h264, (BYTE)header.op, layouts[layout].rects[0], layouts[layout].count[0], data[0],
-			    header.size[0], layouts[layout].rects[1], layouts[layout].count[1], data[1],
-			    header.size[1], image, PIXEL_FORMAT_BGRX32, WIDTH * 4, WIDTH, HEIGHT,
-			    (version == 1) ? RDPGFX_CODECID_AVC444 : RDPGFX_CODECID_AVC444v2);
-			spent += winpr_GetTickCount64NS() - start;
+			const UINT32 codec = (version == 1) ? RDPGFX_CODECID_AVC444 : RDPGFX_CODECID_AVC444v2;
+			INT32 rc = 0;
+			if (layouts[layout].separate && (header.op == 0))
+			{
+				for (int x = 0; (x < 2) && (rc >= 0); x++)
+					rc = avc444_decompress(h264, (BYTE)(x + 1), rects[x], count[x], data[x],
+					                       header.size[x], NULL, 0, NULL, 0, image,
+					                       PIXEL_FORMAT_BGRX32, WIDTH * 4, WIDTH, HEIGHT, codec);
+			}
+			else
+				rc = avc444_decompress(h264, (BYTE)header.op, rects[0], count[0], data[0],
+				                       header.size[0], rects[1], count[1], data[1], header.size[1],
+				                       image, PIXEL_FORMAT_BGRX32, WIDTH * 4, WIDTH, HEIGHT, codec);
+			free(data[0]);
+			free(data[1]);
 			if (rc < 0)
 			{
-				printf("FAIL: decode %d\n", rc);
+				printf("layout %d v%d frame %d: decoding failed with %d\n", layout, version, frame,
+				       rc);
 				return 1;
 			}
 			printf("layout %d v%d frame %d op %u %016llx\n", layout, version, frame, header.op,
 			       (unsigned long long)hash(image, (size_t)WIDTH * HEIGHT * 4));
-			free(data[0]);
-			free(data[1]);
 		}
-		if (layout == 0)
-			fprintf(stderr, "AVC444v%d: %.2f ms per frame\n", version,
-			        (double)spent / 1e6 / FRAMES);
 		h264_context_free(h264);
 	}
 	return 0;
