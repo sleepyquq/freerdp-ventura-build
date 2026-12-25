@@ -29,12 +29,12 @@ The optional `scripts/native-rdp` launcher can be placed beside the extracted `F
 | `freerdp/60-graphics-thread` | Pictures are decoded on their own thread. Before, sound packets waited behind them on the thread all dynamic channels share. |
 | `sdl/10-metal-staging-pool` | SDL's Metal renderer reuses the staging memory for texture updates. |
 
-Run the workflow with the variant `candidate` for all patches, or `baseline` for the snapshot with the timing summary only. The candidate build runs `tests/run.sh` first and publishes nothing if a test fails.
+Run the workflow with the variant `candidate` for all patches, or `baseline` for the snapshot with the timing summary only. The candidate build runs `tests/run.sh` first and publishes nothing if a test fails. The dependencies are kept between builds, so only the first build after a change to them takes about 20 minutes.
 
-To compare both on a Mac, set `FREERDP_PERF_STATS` to a file. Every 10 seconds the client appends counts and percentiles of the decoding, conversion, upload, present and sound times with the CPU usage of the process. It never writes addresses, accounts, pictures or sound.
+To compare both on a Mac, set `FREERDP_PERF_STATS` to a file. Every 10 seconds the client appends counts and percentiles of the decoding, conversion, upload, present and sound times with the CPU usage of the process. It never writes addresses, accounts, pictures or sound. The launcher passes its environment on to the client:
 
 ```sh
-open --env FREERDP_PERF_STATS="$HOME/Library/Logs/freerdp-perf.txt" /Applications/NativeRDP.app
+FREERDP_PERF_STATS="$HOME/Library/Logs/freerdp-perf.txt" /Applications/NativeRDP.app/Contents/MacOS/NativeRDP
 ```
 
 Upstream: https://github.com/FreeRDP/FreeRDP
