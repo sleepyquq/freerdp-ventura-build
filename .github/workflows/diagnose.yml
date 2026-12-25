@@ -8,7 +8,7 @@ permissions:
 jobs:
   clipboard:
     runs-on: macos-15-intel
-    timeout-minutes: 25
+    timeout-minutes: 18
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
       CMAKE_BUILD_PARALLEL_LEVEL: '4'
@@ -35,31 +35,18 @@ jobs:
           key: macos-dependencies-any
           restore-keys: macos-dependencies-
           fail-on-cache-miss: true
-      - uses: actions/cache@v4
-        with:
-          path: ~/ccache
-          key: diagnose-ccache-${{ github.run_id }}
-          restore-keys: diagnose-ccache-
-      - name: Compiler cache
-        run: |
-          brew install ccache > /dev/null 2>&1
-          echo "CCACHE_DIR=$HOME/ccache" >> "$GITHUB_ENV"
-          echo "CCACHE_NOHASHDIR=1" >> "$GITHUB_ENV"
-          echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
-          echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
-          echo "CMAKE_OBJC_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
       - name: SDL with all patches
         run: |
           set -euo pipefail
-          cmake -GNinja -S SDL -B b-sdl -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_STATIC_PIC=ON -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib > /dev/null
-          cmake --build b-sdl > sdl.log 2>&1 || { tail -30 sdl.log; exit 1; }
-          cmake --install b-sdl > /dev/null
+          cmake -GNinja -S SDL -B b-sdl -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_CAMERA=OFF -DSDL_JOYSTICK=OFF -DSDL_HAPTIC=OFF -DSDL_HIDAPI=OFF -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib > /dev/null
+          (cmake --build b-sdl > sdl.log 2>&1 && cmake --install b-sdl > /dev/null && touch sdl.done) &
       - name: The clipboard test
         run: |
           perl -pi -e 's/^cmake --(build|install) freerdp$/true/; s/^bash .*run\.sh.*$/echo "TESTS=\$BUILD\/freerdp-tests" >> "\$GITHUB_ENV"; exit/' upstream/scripts/bundle-mac-os.sh
           bash upstream/scripts/bundle-mac-os.sh --arch x86_64 --target 13.0 --no-deps > configure.log 2>&1 || { tail -40 configure.log; exit 1; }
           t="$PWD/upstream/build-macos/build/freerdp-tests"
           cmake --build "$t" --target TestSDLClipMac > build.log 2>&1 || { grep -E "error|FAILED" -A6 build.log | head -80; exit 1; }
+          for i in $(seq 1 60); do [ -f sdl.done ] && break; sleep 5; done; [ -f sdl.done ] || { tail -30 sdl.log; exit 1; }
           grep -E "sdl_clip.*warning|TestSDLClipMac.*warning" build.log | head
           export DYLD_FALLBACK_LIBRARY_PATH="$PREFIX/lib"
           for i in 1 2 3; do "$t/Testing/TestSDLClipMac" 2>&1 | tail -25; echo "rc=${PIPESTATUS[0]}"; done
@@ -69,3 +56,4 @@ jobs:
           screencapture -c -x && osascript -e 'clipboard info' || echo "no screen capture here"
 # 1798209987
 # 1798210388
+# 1798211967
