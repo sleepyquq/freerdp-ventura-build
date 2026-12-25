@@ -1,8 +1,9 @@
 /* metal_memory [report]: the memory of texture updates over a session.
  *
  * Presents frames whose updates are cut up like those of a video, a scrolled page and moving text.
- * Counts what SDL's Metal renderer allocates, and fails if it keeps allocating after the first
- * second. With report it only prints, to compare other versions of SDL. */
+ * Counts what SDL's Metal renderer allocates after the first second of each part. The second of its two
+ * staging buffers is only made when the GPU falls behind, which can happen at any time: that one may
+ * still come, and little else. With report it only prints, to compare other versions of SDL. */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -16,6 +17,8 @@
 #define HEIGHT 1440
 #define FRAMES 200
 #define MAX_UPDATES 8
+#define BUFFER_SIZE (WIDTH * HEIGHT * 4ull)
+#define OTHER_BYTES 8192ull /* each frame, for what is not a staging buffer */
 
 static atomic_ullong allocations;
 static atomic_ullong allocated;
@@ -91,6 +94,7 @@ int main(int argc, char* argv[])
 	print_memory("start", device, 0);
 
 	int result = 0;
+	unsigned long long total = 0;
 	const char* names[] = { "fullscreen", "scroll", "text", "scroll again" };
 	SDL_srand(3);
 	for (int phase = 0; phase < 4; phase++)
@@ -134,9 +138,11 @@ int main(int argc, char* argv[])
 			SDL_Delay(16);
 		}
 		print_memory(names[phase], device, FRAMES);
-		if (!report && (allocated / FRAMES > 64 * 1024))
-			result = 1;
+		total += allocated;
 	}
+	printf("%.1f MiB allocated in all, a staging buffer has %.1f\n", total / 1048576.0, BUFFER_SIZE / 1048576.0);
+	if (!report && (total > BUFFER_SIZE + 4 * FRAMES * OTHER_BYTES))
+		result = 1;
 	if (result != 0)
 		printf("FAIL: updates keep allocating memory\n");
 	SDL_Quit();
