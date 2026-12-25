@@ -1,0 +1,110 @@
+#!/bin/bash
+# Use the panel's native HiDPI backing mode for a single RDP session.
+set -euo pipefail
+
+base="$(cd "$(dirname "$0")" && pwd)"
+
+display_mode() {
+    /usr/bin/ruby --disable-gems - "$@" <<'RUBY'
+require 'fiddle/import'
+
+module Display
+  extend Fiddle::Importer
+  dlload '/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics',
+         '/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation'
+  extern 'unsigned int CGMainDisplayID()'
+  extern 'void* CGDisplayCopyDisplayMode(unsigned int)'
+  extern 'void* CGDisplayCopyAllDisplayModes(unsigned int, void*)'
+  extern 'size_t CGDisplayModeGetWidth(void*)'
+  extern 'size_t CGDisplayModeGetHeight(void*)'
+  extern 'size_t CGDisplayModeGetPixelWidth(void*)'
+  extern 'size_t CGDisplayModeGetPixelHeight(void*)'
+  extern 'unsigned int CGDisplayModeGetIODisplayModeID(void*)'
+  extern 'int CGDisplaySetDisplayMode(unsigned int, void*, void*)'
+  extern 'void* CFDictionaryCreateMutable(void*, long, void*, void*)'
+  extern 'void CFDictionarySetValue(void*, void*, void*)'
+  extern 'long CFArrayGetCount(void*)'
+  extern 'void* CFArrayGetValueAtIndex(void*, long)'
+  extern 'void CFRelease(void*)'
+end
+
+def constant(name)
+  Fiddle::Pointer.new(Fiddle::Handle::DEFAULT[name])[0, Fiddle::SIZEOF_VOIDP].unpack('J')[0]
+end
+
+def geometry(mode)
+  [Display.CGDisplayModeGetWidth(mode), Display.CGDisplayModeGetHeight(mode),
+   Display.CGDisplayModeGetPixelWidth(mode), Display.CGDisplayModeGetPixelHeight(mode)]
+end
+
+display = Display.CGMainDisplayID
+abort 'The main display is unavailable.' if display == 0
+current = Display.CGDisplayCopyDisplayMode(display)
+abort 'Cannot read the current display mode.' if current.to_i == 0
+current_id = Display.CGDisplayModeGetIODisplayModeID(current)
+if ARGV[0] == 'current'
+  puts current_id
+  Display.CFRelease(current)
+  exit
+end
+if ARGV[0] == 'show'
+  puts "Current: #{geometry(current).join('x')}"
+end
+
+dict = Display.CFDictionaryCreateMutable(nil, 0, nil, nil)
+Display.CFDictionarySetValue(dict, constant('kCGDisplayShowDuplicateLowResolutionModes'),
+                             constant('kCFBooleanTrue'))
+modes = Display.CGDisplayCopyAllDisplayModes(display, dict)
+abort 'Cannot enumerate display modes.' if modes.to_i == 0
+selected = nil
+Display.CFArrayGetCount(modes).times do |i|
+  mode = Display.CFArrayGetValueAtIndex(modes, i)
+  if ARGV[0] == 'set-id'
+    selected = mode if Display.CGDisplayModeGetIODisplayModeID(mode) == Integer(ARGV[1])
+  elsif geometry(mode) == [1152, 720, 2304, 1440]
+    selected = mode
+  end
+end
+abort 'Requested display mode is unavailable.' unless selected
+if ARGV[0] == 'show'
+  puts "Native HiDPI mode: #{geometry(selected).join('x')}"
+else
+  result = Display.CGDisplaySetDisplayMode(display, selected, nil)
+  abort "Display mode change failed (#{result})." unless result == 0
+end
+Display.CFRelease(modes)
+Display.CFRelease(dict)
+Display.CFRelease(current)
+RUBY
+}
+
+if [ "${1:-}" = "--show" ]; then
+    display_mode show
+    exit
+fi
+if [ "$#" -lt 1 ]; then
+    echo 'Usage: native-rdp HOST [additional FreeRDP options]' >&2
+    echo 'Use RDP_SCALE=150 native-rdp HOST to request a standard 150% scale.' >&2
+    exit 2
+fi
+client="$(find "$base/FreeRDP.app/Contents/MacOS" -maxdepth 1 -type f -name 'sdl*freerdp*' -print -quit)"
+test -x "$client" || { echo "FreeRDP SDL client not found beside this launcher." >&2; exit 1; }
+host="$1"
+shift
+scale="${RDP_SCALE:-160}"
+case "$scale" in
+  ''|*[!0-9]*) echo 'RDP_SCALE must be a percentage from 100 to 500.' >&2; exit 2 ;;
+esac
+if [ "$scale" -lt 100 ] || [ "$scale" -gt 500 ]; then
+    echo 'RDP_SCALE must be a percentage from 100 to 500.' >&2; exit 2
+fi
+original="$(display_mode current)"
+restore() {
+    display_mode set-id "$original" || echo "Could not restore display mode $original." >&2
+}
+trap restore EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+display_mode set-native
+"$client" "/v:$host" /f /size:2304x1440 "/scale-desktop:$scale" /scale-device:100 \
+    /multitransport:udp -dynamic-resolution "$@"

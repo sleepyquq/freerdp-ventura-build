@@ -12,4 +12,6 @@ For a native 2304 × 1440 Retina panel, select the 1152 × 720 HiDPI macOS mode,
 
 The executable name is recorded in the packaged README. Windows can quantize requested scale percentages to supported values. Device scale factor is independent of desktop scale factor. Passwords should be entered at the client's prompt.
 
+The optional `scripts/native-rdp` launcher can be placed beside the extracted `FreeRDP.app`. Run `bash native-rdp --show` to verify the available display mode without changing it. Run `bash native-rdp HOST` to request 160% scaling, automatically switch to the native HiDPI display mode, and restore the previous mode when the client exits. Use `RDP_SCALE=150 bash native-rdp HOST` for a standard scale percentage.
+
 Upstream: https://github.com/FreeRDP/FreeRDP

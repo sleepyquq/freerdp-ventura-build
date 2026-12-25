@@ -63,6 +63,8 @@ Client executable: FreeRDP.app/Contents/MacOS/$(basename "$client")
 Example: ./FreeRDP.app/Contents/MacOS/$(basename "$client") /v:HOST /f /size:2304x1440 /scale-desktop:160 /scale-device:100 /multitransport:udp
 Use the native HiDPI display mode before starting. Actual Windows DPI and decoder/transport require a live session check.
 EOF
+cp scripts/native-rdp "$stage/native-rdp"
+chmod +x "$stage/native-rdp"
 tar -czf "$dist/FreeRDP-3.35.0-macos13-x86_64.tar.gz" -C "$stage" .
 (cd "$dist" && shasum -a 256 FreeRDP-3.35.0-macos13-x86_64.tar.gz > SHA256SUMS)
 mv "$stage/buildconfig.txt" "$dist/buildconfig.txt"
