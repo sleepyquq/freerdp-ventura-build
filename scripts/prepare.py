@@ -1,6 +1,10 @@
-"""Adapt the pinned upstream macOS bundler to this build's feature set."""
+"""Adapt the pinned upstream macOS bundler to this build's feature set.
+
+prepare.py BUNDLER [candidate|baseline]
+"""
 from pathlib import Path
 import re
+import shlex
 import sys
 
 
@@ -18,6 +22,8 @@ def remove_block(text: str, pattern: str) -> str:
 
 
 path = Path(sys.argv[1])
+candidate = (sys.argv[2] if len(sys.argv) > 2 else "candidate") == "candidate"
+repository = Path(__file__).resolve().parent.parent
 script = path.read_text()
 script = replace_once(script, "-b openssl-3.6.0 ", "-b openssl-3.6.5 ")
 script = replace_once(script, "https://gitlab.xiph.org/xiph/opus.git", "https://github.com/xiph/opus.git")
@@ -51,6 +57,22 @@ flags = [
     '-DOPENSSL_ROOT_DIR="$INSTALL"',
 ]
 script = replace_once(script, "-DWITH_PLATFORM_SERVER=OFF", " \\\n  ".join(flags))
+if candidate:
+    clone = "https://github.com/libsdl-org/SDL.git\n"
+    patch = repository / "scripts/patches/sdl/10-metal-staging-pool.patch"
+    script = replace_once(script, clone, f"{clone}    git -C SDL apply {shlex.quote(str(patch))}\n")
+    # Build and run the tests against the same dependencies, before the bundler moves them. The
+    # tests need internal symbols, so the shipped libraries come from their own build.
+    configure = re.search(r"^cmake -GNinja -Bfreerdp .*?(?=^\n?cmake --build freerdp$)", script,
+                          flags=re.MULTILINE | re.DOTALL)
+    if not configure:
+        raise ValueError("Unexpected upstream configure command")
+    tests = configure.group(0).rstrip().replace("-Bfreerdp ", "-Bfreerdp-tests ", 1)
+    run = shlex.quote(str(repository / "tests/run.sh"))
+    script = replace_once(
+        script, "cmake --install freerdp\n",
+        f'cmake --install freerdp\n\n{tests} \\\n  -DBUILD_TESTING=ON\n'
+        f'bash {run} "$BUILD/freerdp-tests" "$SCRIPT_PATH/.." "$INSTALL"\n')
 path.write_text(script)
 
 # Prefer hardware when available. Keep Apple's software fallback for unsupported streams.

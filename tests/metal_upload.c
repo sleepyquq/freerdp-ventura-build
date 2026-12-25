@@ -12,7 +12,8 @@
 static Uint32 pixel(int frame, int x, int y)
 {
 	const Uint32 v = (Uint32)(x * 7 + y * 13 + frame * 101);
-	return 0xFF000000u | ((v & 0xFF) << 16) | (((v >> 3) & 0xFF) << 8) | ((Uint32)(frame * 37) & 0xFF);
+	return 0xFF000000u | ((v & 0xFF) << 16) | (((v >> 3) & 0xFF) << 8) |
+	       ((Uint32)(frame * 37) & 0xFF);
 }
 
 static void paint(SDL_Surface* s, int frame, const SDL_Rect* r)

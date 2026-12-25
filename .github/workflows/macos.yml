@@ -2,6 +2,12 @@ name: FreeRDP macOS Ventura Intel
 
 on:
   workflow_dispatch:
+    inputs:
+      variant:
+        description: 'candidate: every patch. baseline: the deployed desktop snapshot with measurements only.'
+        type: choice
+        options: [candidate, baseline]
+        default: candidate
 
 permissions:
   contents: read
@@ -14,6 +20,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
       CMAKE_BUILD_PARALLEL_LEVEL: '4'
       FREERDP_COMMIT: 61927fa6a2a2176434cf9135bb70a0081da05e48
+      VARIANT: ${{ inputs.variant || 'candidate' }}
     steps:
       - uses: actions/checkout@v4
       - name: Prepare native build tools
@@ -33,8 +40,8 @@ jobs:
           git -C upstream fetch --depth=1 origin "$FREERDP_COMMIT"
           git -C upstream checkout --detach FETCH_HEAD
           test "$(git -C upstream rev-parse HEAD)" = "$FREERDP_COMMIT"
-          git -C upstream apply ../scripts/frame-snapshot.patch
-          python3 scripts/prepare.py upstream/scripts/bundle-mac-os.sh
+          bash scripts/apply-patches.sh upstream "$VARIANT"
+          python3 scripts/prepare.py upstream/scripts/bundle-mac-os.sh "$VARIANT"
           bash -n upstream/scripts/bundle-mac-os.sh
       - name: Build native client and dependencies
         run: |
@@ -48,7 +55,7 @@ jobs:
           bash scripts/package.sh upstream dist
       - uses: actions/upload-artifact@v4
         with:
-          name: FreeRDP-Ventura-x86_64
+          name: FreeRDP-Ventura-x86_64-${{ env.VARIANT }}
           path: dist/*
           if-no-files-found: error
           retention-days: 7
