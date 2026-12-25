@@ -1,0 +1,13 @@
+name: Verify patches
+on:
+  push:
+    branches: ['claude/**']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: sysctl -n machdep.cpu.brand_string hw.ncpu; swiftc -O tests/probe.swift -o probe && ./probe
