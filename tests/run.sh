@@ -57,7 +57,9 @@ sequence() {
 }
 
 echo "== Build the tests"
-cmake --build "$build" --target TestFreeRDPCodec TestPrimitives TestSDLFrameExchange TestRdpgfxWorker > "$work/build.log" 2>&1 ||
+targets=(TestFreeRDPCodec TestPrimitives TestSDLFrameExchange TestRdpgfxWorker)
+if [ "$(uname -s)" = Darwin ]; then targets+=(TestSDLClipMac); fi
+cmake --build "$build" --target "${targets[@]}" > "$work/build.log" 2>&1 ||
     { grep -E 'error|FAILED' -A5 "$work/build.log" | head -60; exit 1; }
 flags=(-O2 -Wno-deprecated-declarations -I"$source/include" -I"$source/winpr/include"
     -I"$build/include" -I"$build/winpr/include" -L"$build/libfreerdp" -L"$build/winpr/libwinpr"
@@ -78,6 +80,7 @@ check "Updates cut into pieces" "$work/regions"
 check "Decoded clip compared with the unpatched version" sequence
 check "Memory while decoding for a long time" "$work/memory" "$here/avc444_large.bin" 2304 1440 3
 if [ "$(uname -s)" = Darwin ]; then
+    check "Screenshots and files on the clipboard" upstream TestSDLClipMac
     check "The same clip decoded to I420" sequence FREERDP_VT_NV12=0
     check "Memory while decoding to I420" env FREERDP_VT_NV12=0 "$work/memory" "$here/avc444_large.bin" 2304 1440 3
 fi
