@@ -30,6 +30,7 @@ upstream() {
 
 # The decoder tests come first, those of the encoder last. The client only decodes the desktop, and a
 # virtual machine may lack a working encoder: a failure there is shown but does not stop the build.
+# On GitHub's Intel runner, FreeRDP 3.35.0 without the patches fails testEncodeAvc444v2Widths.
 h264() {
     upstream TestFreeRDPCodecH264 > "$work/h264.log" 2>&1 && return 0
     cat "$work/h264.log"
