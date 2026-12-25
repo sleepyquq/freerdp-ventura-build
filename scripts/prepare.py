@@ -43,7 +43,30 @@ flags = [
     "-DWITH_CLIENT_SDL3=ON",
     "-DWITH_RDPEUDP=ON",
     "-DWITH_APPLE_VIDEOTOOLBOX=ON",
+    "-DCHANNEL_RDPECAM=ON",
+    "-DCHANNEL_RDPECAM_CLIENT=ON",
+    "-DWITH_RDPECAM_MOVIE=OFF",
+    "-DWITH_RDPECAM_GSTREAMER=OFF",
+    "-DWITH_MACAUDIO=ON",
     '-DOPENSSL_ROOT_DIR="$INSTALL"',
 ]
 script = replace_once(script, "-DWITH_PLATFORM_SERVER=OFF", " \\\n  ".join(flags))
 path.write_text(script)
+
+# Prefer hardware when available. Keep Apple's software fallback for unsupported streams.
+codec = path.parent.parent / "libfreerdp/codec/h264_videotoolbox.m"
+source = codec.read_text()
+start = source.index("/* A NULL decoder specification")
+end = source.index("CFRelease(attributes);", start)
+source = source[:start] + """const void* key = kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder;
+	const void* value = kCFBooleanTrue;
+	CFDictionaryRef spec = CFDictionaryCreate(kCFAllocatorDefault, &key, &value, 1,
+	                                           &kCFTypeDictionaryKeyCallBacks,
+	                                           &kCFTypeDictionaryValueCallBacks);
+	status = VTDecompressionSessionCreate(kCFAllocatorDefault, format, spec, attributes,
+	                                      &callback, &sys->session);
+	if (spec)
+		CFRelease(spec);
+	""" + source[end:]
+codec.write_text(replace_once(source, 'WLOG_DEBUG, "VideoToolbox H.264 decoder:',
+                              'WLOG_INFO, "VideoToolbox H.264 decoder:'))

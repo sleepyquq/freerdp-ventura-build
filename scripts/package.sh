@@ -38,12 +38,25 @@ PY
     codesign --force --sign - "$item"
 done < <(find "$stage/FreeRDP.app/Contents" -type f -print0)
 
+plist="$stage/FreeRDP.app/Contents/Info.plist"
+plutil -create xml1 "$plist"
+plutil -insert CFBundleIdentifier -string org.localbuild.freerdp.ventura "$plist"
+plutil -insert CFBundleExecutable -string "$(basename "$client")" "$plist"
+plutil -insert CFBundlePackageType -string APPL "$plist"
+plutil -insert CFBundleName -string FreeRDP "$plist"
+plutil -insert CFBundleVersion -string 3.35.0 "$plist"
+plutil -insert NSCameraUsageDescription -string "Redirect your camera to the remote desktop when enabled." "$plist"
+plutil -insert NSMicrophoneUsageDescription -string "Redirect your microphone to the remote desktop when enabled." "$plist"
+codesign --force --sign - "$stage/FreeRDP.app"
+codesign --verify --strict "$stage/FreeRDP.app"
+
 "$client" /buildconfig > "$stage/buildconfig.txt" 2>&1
 grep -Ei 'WITH_RDPEUDP=(ON|TRUE|1)' "$stage/buildconfig.txt"
 grep -Ei 'WITH_APPLE_VIDEOTOOLBOX=(ON|TRUE|1)' "$stage/buildconfig.txt"
 "$client" /help > "$stage/help.txt" 2>&1 || true
 grep -q 'scale-desktop' "$stage/help.txt"
 grep -q 'multitransport' "$stage/help.txt"
+grep -q 'rdpecam' "$stage/help.txt"
 cp "$cache" "$stage/cmake-cache.txt"
 
 mkdir -p "$stage/licenses"
