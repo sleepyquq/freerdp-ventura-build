@@ -1,56 +1,112 @@
 diff --git a/src/render/metal/SDL_render_metal.m b/src/render/metal/SDL_render_metal.m
-index e11fe1c..7535d63 100644
+index e11fe1c..70067e1 100644
 --- a/src/render/metal/SDL_render_metal.m
 +++ b/src/render/metal/SDL_render_metal.m
-@@ -140,6 +140,7 @@ typedef struct METAL_ShaderPipelines
+@@ -127,6 +127,8 @@ typedef struct METAL_ShaderPipelines
+     METAL_PipelineCache caches[SDL_METAL_FRAGMENT_COUNT];
+ } METAL_ShaderPipelines;
+ 
++@class SDL3METAL_StagingBuffer;
++
+ @interface SDL3METAL_RenderData : NSObject
+ @property(nonatomic, retain) id<MTLDevice> mtldevice;
+ @property(nonatomic, retain) id<MTLCommandQueue> mtlcmdqueue;
+@@ -140,6 +142,7 @@ typedef struct METAL_ShaderPipelines
  @property(nonatomic, assign) SDL_MetalView mtlview;
  @property(nonatomic, retain) CAMetalLayer *mtllayer;
  @property(nonatomic, retain) MTLRenderPassDescriptor *mtlpassdesc;
-+@property(nonatomic, retain) NSMutableArray<id<MTLBuffer>> *stagingbuffers;
++@property(nonatomic, retain) NSMutableArray<SDL3METAL_StagingBuffer *> *stagingbuffers;
  @property(nonatomic, assign) METAL_ShaderPipelines *activepipelines;
  @property(nonatomic, assign) METAL_ShaderPipelines *allpipelines;
  @property(nonatomic, assign) int pipelinescount;
-@@ -765,6 +766,85 @@ static MTLStorageMode METAL_GetStorageMode(id<MTLResource> resource)
+@@ -765,6 +768,131 @@ static MTLStorageMode METAL_GetStorageMode(id<MTLResource> resource)
      return resource.storageMode;
  }
  
-+/* Staging memory for texture updates, reused once the GPU has copied it. A new allocation has to be
-+ * mapped and zeroed page by page, which for full screen updates costs more than the copy itself. */
-+#define METAL_MAX_STAGING_BUFFERS 4
++/* Staging memory for texture updates. A new allocation has to be mapped and zeroed page by page, which
++ * for full screen updates costs more than the copy itself, and drivers may keep what is freed. So there
++ * are a few buffers, each large enough for the whole texture. The updates of a frame are placed one
++ * behind the other, and a buffer starts over when the GPU has copied everything in it. */
++#define METAL_MAX_STAGING_BUFFERS 3
++#define METAL_MIN_STAGING_SIZE    (256 * 1024)
++#define METAL_STAGING_ALIGNMENT   256
 +
-+static id<MTLBuffer> METAL_AcquireStagingBuffer(SDL3METAL_RenderData *data, NSUInteger length)
++@interface SDL3METAL_StagingBuffer : NSObject
 +{
-+    NSMutableArray<id<MTLBuffer>> *pool = data.stagingbuffers;
-+    @synchronized(pool) {
++  @public
++    SDL_AtomicInt pending; // updates the GPU has not copied yet
++}
++@property(nonatomic, retain) id<MTLBuffer> buffer;
++@property(nonatomic, retain) id<MTLCommandBuffer> lastuse;
++@property(nonatomic, assign) NSUInteger used;
++@end
++
++@implementation SDL3METAL_StagingBuffer
++@end
++
++// A buffer with length free bytes at its used offset. Only the thread of the renderer gets here.
++static SDL3METAL_StagingBuffer *METAL_AcquireStagingBuffer(SDL3METAL_RenderData *data, NSUInteger length, NSUInteger wanted)
++{
++    NSMutableArray<SDL3METAL_StagingBuffer *> *pool = data.stagingbuffers;
++
++    for (int attempt = 0; attempt < 2; attempt++) {
 +        for (NSUInteger i = 0; i < pool.count; i++) {
-+            id<MTLBuffer> buffer = pool[i];
-+            if (buffer.length >= length) {
-+                [pool removeObjectAtIndex:i];
-+                return buffer;
++            SDL3METAL_StagingBuffer *staging = pool[i];
++            if (SDL_GetAtomicInt(&staging->pending) == 0) {
++                staging.used = 0;
++                staging.lastuse = nil;
++                if (staging.buffer.length < length) {
++                    // From a smaller texture
++                    [pool removeObjectAtIndex:i--];
++                    continue;
++                }
++            }
++            if (staging.used + length <= staging.buffer.length) {
++                return staging;
 +            }
 +        }
-+        // They are all too small, make room for larger ones.
-+        [pool removeAllObjects];
++
++        if (pool.count < METAL_MAX_STAGING_BUFFERS) {
++            SDL3METAL_StagingBuffer *staging = [[SDL3METAL_StagingBuffer alloc] init];
++            const NSUInteger size = SDL_max(SDL_max(length, wanted), METAL_MIN_STAGING_SIZE);
++            staging.buffer = [data.mtldevice newBufferWithLength:size options:MTLResourceStorageModeShared];
++            if (staging.buffer == nil) {
++                return nil;
++            }
++            [pool addObject:staging];
++            return staging;
++        }
++
++        // The GPU is that many frames behind: wait for the oldest one instead of queueing even more.
++        SDL3METAL_StagingBuffer *oldest = pool[0];
++        [oldest.lastuse waitUntilCompleted];
++        while (SDL_GetAtomicInt(&oldest->pending) != 0) {
++            SDL_DelayNS(50 * 1000);
++        }
++        [pool removeObjectAtIndex:0];
++        [pool addObject:oldest];
 +    }
-+    return [data.mtldevice newBufferWithLength:length options:MTLResourceStorageModeShared];
++
++    return nil;
 +}
 +
 +static bool METAL_UpdateTextureStaged(SDL3METAL_RenderData *data, id<MTLTexture> texture, SDL_Rect rect,
 +                                      int slice, const void *pixels, int pitch)
 +{
 +    const size_t rowbytes = (size_t)rect.w * 4;
-+    NSMutableArray<id<MTLBuffer>> *pool = data.stagingbuffers;
-+    id<MTLBuffer> buffer = METAL_AcquireStagingBuffer(data, rowbytes * rect.h);
++    const size_t length = rowbytes * rect.h;
++    SDL3METAL_StagingBuffer *staging = METAL_AcquireStagingBuffer(data, length, texture.width * texture.height * 4);
 +    id<MTLBlitCommandEncoder> blitcmd;
 +
-+    if (buffer == nil) {
++    if (staging == nil) {
 +        return SDL_OutOfMemory();
 +    }
 +
++    const NSUInteger offset = staging.used;
 +    const Uint8 *src = (const Uint8 *)pixels;
-+    Uint8 *dst = (Uint8 *)[buffer contents];
++    Uint8 *dst = (Uint8 *)[staging.buffer contents] + offset;
 +    if ((size_t)pitch == rowbytes) {
-+        SDL_memcpy(dst, src, rowbytes * rect.h);
++        SDL_memcpy(dst, src, length);
 +    } else {
 +        for (int row = 0; row < rect.h; row++) {
 +            SDL_memcpy(dst, src, rowbytes);
@@ -58,6 +114,7 @@ index e11fe1c..7535d63 100644
 +            dst += rowbytes;
 +        }
 +    }
++    staging.used = (offset + length + METAL_STAGING_ALIGNMENT - 1) / METAL_STAGING_ALIGNMENT * METAL_STAGING_ALIGNMENT;
 +
 +    if (data.mtlcmdencoder != nil) {
 +        [data.mtlcmdencoder endEncoding];
@@ -69,10 +126,10 @@ index e11fe1c..7535d63 100644
 +    }
 +
 +    blitcmd = [data.mtlcmdbuffer blitCommandEncoder];
-+    [blitcmd copyFromBuffer:buffer
-+               sourceOffset:0
++    [blitcmd copyFromBuffer:staging.buffer
++               sourceOffset:offset
 +          sourceBytesPerRow:rowbytes
-+        sourceBytesPerImage:rowbytes * rect.h
++        sourceBytesPerImage:length
 +                 sourceSize:MTLSizeMake(rect.w, rect.h, 1)
 +                  toTexture:texture
 +           destinationSlice:slice
@@ -80,12 +137,10 @@ index e11fe1c..7535d63 100644
 +          destinationOrigin:MTLOriginMake(rect.x, rect.y, 0)];
 +    [blitcmd endEncoding];
 +
++    SDL_AddAtomicInt(&staging->pending, 1);
++    staging.lastuse = data.mtlcmdbuffer;
 +    [data.mtlcmdbuffer addCompletedHandler:^(id<MTLCommandBuffer> cmdbuffer) {
-+      @synchronized(pool) {
-+          if (pool.count < METAL_MAX_STAGING_BUFFERS) {
-+              [pool addObject:buffer];
-+          }
-+      }
++      SDL_AddAtomicInt(&staging->pending, -1);
 +    }];
 +    [data.mtlcmdbuffer commit];
 +    data.mtlcmdbuffer = nil;
@@ -96,7 +151,7 @@ index e11fe1c..7535d63 100644
  static bool METAL_UpdateTextureInternal(SDL_Renderer *renderer, SDL3METAL_TextureData *texturedata,
                                         id<MTLTexture> texture, SDL_Rect rect, int slice,
                                         const void *pixels, int pitch)
-@@ -783,6 +863,10 @@ static bool METAL_UpdateTextureInternal(SDL_Renderer *renderer, SDL3METAL_Textur
+@@ -783,6 +911,10 @@ static bool METAL_UpdateTextureInternal(SDL_Renderer *renderer, SDL3METAL_Textur
          return true;
      }
  
@@ -107,7 +162,7 @@ index e11fe1c..7535d63 100644
      desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:texture.pixelFormat
                                                                width:rect.w
                                                               height:rect.h
-@@ -2065,6 +2149,7 @@ static bool METAL_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, SDL
+@@ -2065,6 +2197,7 @@ static bool METAL_CreateRenderer(SDL_Renderer *renderer, SDL_Window *window, SDL
          data.mtllayer = layer;
          mtlcmdqueue = [data.mtldevice newCommandQueue];
          data.mtlcmdqueue = mtlcmdqueue;

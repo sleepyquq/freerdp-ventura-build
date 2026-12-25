@@ -12,3 +12,4 @@ awdl/*.c text eol=lf
 scripts/rdp text eol=lf
 deploy/*.sh text eol=lf
 deploy/*.plist text eol=lf
+*.m text eol=lf
