@@ -87,7 +87,10 @@ func run() throws {
     let client = app.bundleURL.appendingPathComponent("Contents/Helpers/FreeRDP.app/Contents/MacOS/sdl-freerdp")
     let process = Process()
     process.executableURL = client
-    process.arguments = ["/v:" + host, "/u:" + user, "/d:" + domain, "/from-stdin:force",
+    // Both addresses reach the same certificate-pinned PC. Keep its Keychain identity stable.
+    let lan = app.object(forInfoDictionaryKey: "RDPLocalAddress") as? String
+    let destination = NSEvent.modifierFlags.contains(.shift) ? host : (lan ?? host)
+    process.arguments = ["/v:" + destination, "/u:" + user, "/d:" + domain, "/from-stdin:force",
         "/cert:fingerprint:sha256:" + fingerprint, "/sec:nla", "/f", "/size:2304x1440",
         "/scale-desktop:160", "/scale-device:100", "-dynamic-resolution", "/multitransport:udp",
         "/gfx:AVC420,AVC444,thin-client:on", "/sound:sys:mac", "/audio-mode:0", "/microphone:sys:mac",
