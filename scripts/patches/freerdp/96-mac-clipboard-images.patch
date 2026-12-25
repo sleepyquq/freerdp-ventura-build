@@ -1,5 +1,5 @@
 diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
-index f10bea7..c9ddc50 100644
+index f10bea7..5cbaf0b 100644
 --- a/client/SDL/SDL3/CMakeLists.txt
 +++ b/client/SDL/SDL3/CMakeLists.txt
 @@ -54,6 +54,8 @@ set(SRCS
@@ -23,12 +23,13 @@ index f10bea7..c9ddc50 100644
  include_directories(${CMAKE_CURRENT_BINARY_DIR})
  
  addtargetwithresourcefile(${MODULE_NAME} "${WIN32_GUI_FLAG}" "${PROJECT_VERSION}" SRCS)
-@@ -224,6 +231,17 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
+@@ -224,6 +231,18 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
    set_target_properties(TestSDLFrameExchange PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
    add_test(NAME TestSDLFrameExchange COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLFrameExchange)
  
 +  if(APPLE)
-+    enable_language(OBJCXX)
++    # the C++ compiler knows Objective-C++ by the name of the file
++    set_source_files_properties(test/TestSDLClipMac.mm PROPERTIES LANGUAGE CXX)
 +    add_executable(TestSDLClipMac test/TestSDLClipMac.mm ${FRAME_TEST_SRCS})
 +    target_link_libraries(TestSDLClipMac PRIVATE ${LIBS} "-framework AppKit")
 +    target_include_directories(TestSDLClipMac PRIVATE $<TARGET_PROPERTY:${MODULE_NAME},INCLUDE_DIRECTORIES>)

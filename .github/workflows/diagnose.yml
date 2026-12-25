@@ -51,3 +51,4 @@ jobs:
           export DYLD_FALLBACK_LIBRARY_PATH="$PREFIX/lib"
           for i in 1 2 3; do "$t/Testing/TestSDLClipMac" 2>&1 | tail -25; echo "rc=${PIPESTATUS[0]}"; done
           screencapture -c -x && osascript -e 'clipboard info' || echo "no screen capture here"
+# 1798209987
