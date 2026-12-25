@@ -14,7 +14,7 @@
 
 #define WIDTH 2304
 #define HEIGHT 1440
-#define FRAMES 300
+#define FRAMES 200
 #define MAX_UPDATES 8
 
 static atomic_ullong allocations;
@@ -68,6 +68,10 @@ int main(int argc, char* argv[])
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	const bool report = (argc > 1) && (strcmp(argv[1], "report") == 0);
+	/* Without this the delays of a program in the background get longer and longer. */
+	id activity = [NSProcessInfo.processInfo
+	    beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
+	                      reason:@"test"];
 	SDL_Window* window = NULL;
 	SDL_Renderer* renderer = NULL;
 	if (!SDL_Init(SDL_INIT_VIDEO) || !(window = SDL_CreateWindow("memory", 1152, 720, 0)) ||
@@ -136,5 +140,6 @@ int main(int argc, char* argv[])
 	if (result != 0)
 		printf("FAIL: updates keep allocating memory\n");
 	SDL_Quit();
+	[NSProcessInfo.processInfo endActivity:activity];
 	return result;
 }

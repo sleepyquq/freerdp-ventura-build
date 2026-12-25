@@ -1,5 +1,5 @@
 diff --git a/src/render/metal/SDL_render_metal.m b/src/render/metal/SDL_render_metal.m
-index e11fe1c..70067e1 100644
+index e11fe1c..74e3cb1 100644
 --- a/src/render/metal/SDL_render_metal.m
 +++ b/src/render/metal/SDL_render_metal.m
 @@ -127,6 +127,8 @@ typedef struct METAL_ShaderPipelines
@@ -25,9 +25,9 @@ index e11fe1c..70067e1 100644
  
 +/* Staging memory for texture updates. A new allocation has to be mapped and zeroed page by page, which
 + * for full screen updates costs more than the copy itself, and drivers may keep what is freed. So there
-+ * are a few buffers, each large enough for the whole texture. The updates of a frame are placed one
++ * are two buffers at most, each large enough for the whole texture. The updates of a frame are placed one
 + * behind the other, and a buffer starts over when the GPU has copied everything in it. */
-+#define METAL_MAX_STAGING_BUFFERS 3
++#define METAL_MAX_STAGING_BUFFERS 2
 +#define METAL_MIN_STAGING_SIZE    (256 * 1024)
 +#define METAL_STAGING_ALIGNMENT   256
 +

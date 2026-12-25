@@ -24,7 +24,7 @@ jobs:
           cp -R plain patched
           for patch in scripts/patches/sdl/*.patch; do git -C patched apply "$PWD/$patch"; done
           for name in plain patched; do
-            cmake -GNinja -S "$name" -B "build-$name" -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF > /dev/null
+            cmake -GNinja -S "$name" -B "build-$name" -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_CAMERA=OFF -DSDL_JOYSTICK=OFF -DSDL_HAPTIC=OFF -DSDL_HIDAPI=OFF > /dev/null
             cmake --build "build-$name" > "build-$name.log" 2>&1 || { tail -40 "build-$name.log"; exit 1; }
             flags=(-O2 -Wall -I "$name/include" -L "build-$name" -lSDL3 "-Wl,-rpath,$PWD/build-$name")
             clang tests/metal_upload.c "${flags[@]}" -o "upload-$name"
