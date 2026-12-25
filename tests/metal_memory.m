@@ -46,6 +46,9 @@ static void count_allocations(id<MTLDevice> device)
 	                    method_getTypeEncoding(method));
 }
 
+static Uint64 slowestUpdate;
+static Uint64 slowestPresent;
+
 static void print_memory(const char* phase, id<MTLDevice> device, int frames)
 {
 	task_vm_info_data_t info;
@@ -55,8 +58,9 @@ static void print_memory(const char* phase, id<MTLDevice> device, int frames)
 	printf("%-12s rss %6.1f  footprint %6.1f  metal %6.1f MiB", phase, info.resident_size / 1048576.0,
 	       info.phys_footprint / 1048576.0, device.currentAllocatedSize / 1048576.0);
 	if (frames > 0)
-		printf("   %5.2f allocations, %6.2f MiB each frame", (double)allocations / frames,
-		       allocated / 1048576.0 / frames);
+		printf("   %5.2f allocations, %6.2f MiB each frame   slowest update %.1f, present %.1f ms",
+		       (double)allocations / frames, allocated / 1048576.0 / frames,
+		       (double)slowestUpdate / 1e6, (double)slowestPresent / 1e6);
 	printf("\n");
 }
 
@@ -97,7 +101,10 @@ int main(int argc, char* argv[])
 			{
 				allocations = 0;
 				allocated = 0;
+				slowestUpdate = 0;
+				slowestPresent = 0;
 			}
+			const Uint64 start = SDL_GetTicksNS();
 			const int updates = (phase == 0) ? 1 : 2 + SDL_rand(MAX_UPDATES - 1);
 			for (int i = 0; i < updates; i++)
 			{
@@ -114,9 +121,12 @@ int main(int argc, char* argv[])
 				if (!SDL_UpdateTexture(texture, &r, p, picture->pitch))
 					result = 1;
 			}
+			const Uint64 updated = SDL_GetTicksNS();
+			slowestUpdate = SDL_max(slowestUpdate, updated - start);
 			if (!SDL_RenderTexture(renderer, texture, NULL, NULL))
 				result = 1;
 			SDL_RenderPresent(renderer);
+			slowestPresent = SDL_max(slowestPresent, SDL_GetTicksNS() - updated);
 			SDL_Delay(16);
 		}
 		print_memory(names[phase], device, FRAMES);
