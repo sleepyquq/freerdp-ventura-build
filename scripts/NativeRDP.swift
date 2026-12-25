@@ -134,9 +134,9 @@ func run() throws {
     var secret = try password(credentialAccount, host: credentialHost)
     defer { secret.resetBytes(in: 0..<secret.count) }
     let display = CGMainDisplayID()
-    let options = [kCGDisplayShowDuplicateLowResolutionModes as String: true] as CFDictionary
+    let displayOptions = [kCGDisplayShowDuplicateLowResolutionModes as String: true] as CFDictionary
     guard let original = CGDisplayCopyDisplayMode(display),
-          let modes = CGDisplayCopyAllDisplayModes(display, options) as? [CGDisplayMode],
+          let modes = CGDisplayCopyAllDisplayModes(display, displayOptions) as? [CGDisplayMode],
           let native = modes.first(where: { $0.isUsableForDesktopGUI() && $0.width == 1152 &&
               $0.height == 720 && $0.pixelWidth == 2304 && $0.pixelHeight == 1440 }),
           CGDisplaySetDisplayMode(display, native, nil) == .success else {
