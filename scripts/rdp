@@ -1,0 +1,70 @@
+#!/bin/bash
+set -eu
+app=/Applications/NativeRDP.app
+usage() {
+    cat <<'HELP'
+  全部连接使用 Tailscale
+  rdp s    Personal PC 1
+  rdp m    Personal PC 2
+  rdp p    Work PC primary
+  rdp b    Work PC backup
+  rdp --check s    只查看目标地址及凭证分组地址
+  右侧 Shift + 回车 切换全屏，+ M 最小化，+ D 断开连接
+HELP
+}
+check=false
+if [[ "${1:-}" == --check ]]; then check=true; shift; fi
+if (( $# > 1 )); then usage >&2; exit 2; fi
+case "$(printf '%s' "${1:-}" | /usr/bin/tr '[:upper:]' '[:lower:]')" in
+    ''|help|-h|--help) usage; exit 0 ;;
+    s|personal1) profile=s ;;
+    m|personal2) profile=m ;;
+    p|work|primary|c) profile=p ;;
+    b|backup) profile=b ;;
+    *) usage >&2; exit 2 ;;
+esac
+if $check; then
+    exec "$app/Contents/MacOS/NativeRDP" --profile "$profile" --check
+fi
+# Only retire a finished launcher. Authentication also has no FreeRDP child.
+finished_launcher() {
+    local pid=$1 log="$HOME/Library/Logs/NativeRDP-status.log" started epoch born
+    [[ "$pid" =~ ^[0-9]+$ && -f "$log" && ! -L "$log" ]] || return 1
+    [[ "$(/bin/ps -p "$pid" -o comm=)" == "$app/Contents/MacOS/NativeRDP" ]] || return 1
+    started=$(LC_ALL=C /bin/ps -p "$pid" -o lstart= | /usr/bin/sed 's/ *$//') || return 1
+    epoch=$(LC_ALL=C /bin/date -j -f '%a %b %e %T %Y' "$started" +%s) || return 1
+    born=$(/usr/bin/stat -f %B "$log") || return 1
+    (( born >= epoch )) || return 1
+    [[ "$(/usr/bin/tail -n 1 "$log")" =~ ^exit[[:space:]][0-9]+$ ]] || return 1
+    /usr/bin/pgrep -P "$pid" >/dev/null && return 1
+    [[ $? == 1 ]] || return 1
+    /usr/bin/pgrep -u "$UID" -x '(sdl-freerdp|sfreerdp)[0-9]*' >/dev/null && return 1
+    [[ $? == 1 ]]
+}
+launcher() { /usr/bin/pgrep -x -u "$UID" NativeRDP || [[ $? == 1 ]]; }
+old=$(launcher)
+if [[ -n "$old" ]]; then
+    # Allow time for the launcher to flush the log and restore display mode.
+    for ((i=0; i<10; i++)); do
+        [[ "$(launcher)" == "$old" ]] || break
+        if finished_launcher "$old"; then
+            /bin/sleep 0.3
+            if [[ "$(launcher)" == "$old" ]] && finished_launcher "$old"; then
+                kill -TERM "$old" 2>/dev/null || :
+            fi
+            break
+        fi
+        /bin/sleep 0.1
+    done
+    for ((i=0; i<10; i++)); do
+        [[ -n "$(launcher)" ]] || break
+        /bin/sleep 0.1
+    done
+    remaining=$(launcher)
+    if [[ -n "$remaining" ]]; then
+        echo "NativeRDP 正在连接、运行或等待确认，请先检查当前窗口。" >&2
+        exit 1
+    fi
+fi
+/usr/bin/notifyutil -p local.nativerdp.awdl.start 2>/dev/null || :
+exec /usr/bin/open --env SDL_VIDEO_MAC_FULLSCREEN_SPACES=0 --env SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS=0 "$app" --args --profile "$profile"

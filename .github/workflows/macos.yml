@@ -46,6 +46,24 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/package.sh upstream dist
+      - name: Build integrated deployment
+        run: |
+          set -euo pipefail
+          swiftc -O -target x86_64-apple-macos13.0 scripts/NativeRDP.swift -o NativeRDP
+          clang -arch x86_64 -mmacosx-version-min=13.0 -Os -Wall -Wextra -Werror -fstack-protector-strong -o awdl-event awdl/awdl-event.c
+          codesign -f -s - awdl-event
+          (cd awdl && sh check.sh ../awdl-event)
+          bash -n deploy/install.sh
+          bash -n scripts/rdp
+          bash deploy/package.sh dist/FreeRDP-3.35.0-macos13-x86_64.tar.gz NativeRDP awdl-event dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NativeRDP-Ventura-deployment
+          path: |
+            dist/NativeRDP-Ventura.tar.gz
+            dist/NativeRDP-Ventura.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/upload-artifact@v4
         with:
           name: FreeRDP-Ventura-x86_64

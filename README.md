@@ -1,5 +1,9 @@
 # FreeRDP for Intel macOS Ventura
 
+For the integrated client, launcher, profile import and AWDL service, see
+[one-step deployment](deploy/README.md). Prebuilt deployment archives are
+available on the repository's Releases page.
+
 This repository builds FreeRDP 3.35.0 using its upstream macOS bundler on GitHub Actions. The source commit is pinned in the workflow. The target is x86-64 and macOS 13.0. The build includes SDL3, Apple VideoToolbox H.264 and experimental RDP UDP multitransport. The build is a local, ad-hoc-signed command-line distribution.
 
 Run the workflow manually and download the artifact. The build checks architecture, deployment target, library dependencies and the compile-time configuration. A successful CI build does not establish that a particular Windows host accepts 160% DPI or that a particular session uses UDP or the hardware decoder.

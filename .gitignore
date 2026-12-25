@@ -1,0 +1,5 @@
+rdp-profiles.plist
+*.local.plist
+*.private.plist
+dist/
+upstream/

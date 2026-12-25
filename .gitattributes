@@ -7,3 +7,5 @@ awdl/*.plist text eol=lf
 awdl/*.c text eol=lf
 *.patch text eol=lf
 scripts/rdp text eol=lf
+deploy/*.sh text eol=lf
+deploy/*.plist text eol=lf
