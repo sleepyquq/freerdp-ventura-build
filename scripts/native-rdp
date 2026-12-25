@@ -5,7 +5,7 @@ set -euo pipefail
 base="$(cd "$(dirname "$0")" && pwd)"
 
 display_mode() {
-    /usr/bin/ruby --disable-gems - "$@" <<'RUBY'
+    /usr/bin/ruby --disable-gems - "$@" 3<&0 <<'RUBY'
 require 'fiddle/import'
 
 module Display
@@ -19,7 +19,6 @@ module Display
   extern 'size_t CGDisplayModeGetHeight(void*)'
   extern 'size_t CGDisplayModeGetPixelWidth(void*)'
   extern 'size_t CGDisplayModeGetPixelHeight(void*)'
-  extern 'unsigned int CGDisplayModeGetIODisplayModeID(void*)'
   extern 'char CGDisplayModeIsUsableForDesktopGUI(void*)'
   extern 'int CGDisplaySetDisplayMode(unsigned int, void*, void*)'
   extern 'void* CFDictionaryCreateMutable(void*, long, void*, void*)'
@@ -42,13 +41,8 @@ display = Display.CGMainDisplayID
 abort 'The main display is unavailable.' if display == 0
 current = Display.CGDisplayCopyDisplayMode(display)
 abort 'Cannot read the current display mode.' if current.to_i == 0
-current_id = Display.CGDisplayModeGetIODisplayModeID(current)
-if ARGV[0] == 'current'
-  puts [current_id, *geometry(current)].join(':')
-  Display.CFRelease(current)
-  exit
-end
-if ARGV[0] == 'show'
+show = ARGV[0] == 'show'
+if show
   puts "Current: #{geometry(current).join('x')}"
 end
 
@@ -61,19 +55,26 @@ selected = nil
 Display.CFArrayGetCount(modes).times do |i|
   mode = Display.CFArrayGetValueAtIndex(modes, i)
   next if Display.CGDisplayModeIsUsableForDesktopGUI(mode) == 0
-  if ARGV[0] == 'set-id'
-    selected = mode if [Display.CGDisplayModeGetIODisplayModeID(mode), *geometry(mode)].join(':') == ARGV[1]
-  elsif geometry(mode) == [1152, 720, 2304, 1440]
+  if geometry(mode) == [1152, 720, 2304, 1440]
     selected = mode
   end
   break if selected
 end
 abort 'Requested display mode is unavailable.' unless selected
-if ARGV[0] == 'show'
+if show
   puts "Native HiDPI mode: #{geometry(selected).join('x')}"
 else
   result = Display.CGDisplaySetDisplayMode(display, selected, nil)
   abort "Display mode change failed (#{result})." unless result == 0
+  # CoreGraphics rolls back the temporary mode when the calling process exits.
+  begin
+    child = Process.spawn(*ARGV, in: 3)
+    Signal.trap('TERM') { Process.kill('TERM', child) rescue nil }
+    _, status = Process.wait2(child)
+    exit(status.exitstatus || 128 + status.termsig)
+  ensure
+    warn 'Could not restore display mode.' unless Display.CGDisplaySetDisplayMode(display, current, nil) == 0
+  end
 end
 Display.CFRelease(modes)
 Display.CFRelease(dict)
@@ -101,13 +102,5 @@ esac
 if [ "$scale" -lt 100 ] || [ "$scale" -gt 500 ]; then
     echo 'RDP_SCALE must be a percentage from 100 to 500.' >&2; exit 2
 fi
-original="$(display_mode current)"
-restore() {
-    display_mode set-id "$original" || echo "Could not restore display mode $original." >&2
-}
-trap restore EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-display_mode set-native
-"$client" "/v:$host" /f /size:2304x1440 "/scale-desktop:$scale" /scale-device:100 \
+display_mode "$client" "/v:$host" /f /size:2304x1440 "/scale-desktop:$scale" /scale-device:100 \
     /multitransport:udp -dynamic-resolution /gfx:AVC420,AVC444,thin-client:on "$@"
