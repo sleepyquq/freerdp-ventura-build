@@ -35,10 +35,12 @@ The optional `scripts/native-rdp` launcher can be placed beside the extracted `F
 | `freerdp/80-decoder-pool-and-queue-stats` | Objects the decoder autoreleases are freed after each picture. The statistics show the graphics queue and the pieces of each update, the log shows I420 or NV12. |
 | `freerdp/90-nv12-default-and-memory-stats` | NV12 is the default, `FREERDP_VT_NV12=0` goes back to I420. The statistics show the footprint and what malloc uses and holds. |
 | `freerdp/95-mac-vertical-sync` | New frames wait for the display on macOS. Before, they could replace the old one halfway down the screen, and images looked stretched while scrolling. `SDL_RENDER_VSYNC=0` turns it off. |
+| `freerdp/96-mac-clipboard-images` | A screenshot, or a single image file copied in the Finder, can be pasted into Windows programs as a picture. The names of copied files are no longer offered as text. |
 | `sdl/10-metal-staging-pool` | SDL's Metal renderer places the texture updates of a frame in one of at most two reused staging buffers. |
 | `sdl/20-mac-precise-scroll` | On macOS, converts AppKit precise scroll deltas into fractional RDP notches. Discrete mouse wheels retain upstream behavior. |
 | `sdl/30-mac-native-scroll` | Turns on the momentum of macOS, which SDL turns off by default, keeps a mostly straight gesture on its axis, and stops the momentum when Control, Option or Command is pressed. |
 | `sdl/40-mac-cursor` | Brings the remote cursor back after the Dock or another program replaced it with its own arrow. |
+| `sdl/50-mac-clipboard-poll` | What is copied while the window is active, like a screenshot, is noticed within half a second and not only when the window is activated again. |
 
 Trackpad gestures keep the distance, acceleration and momentum macOS gives them. 80 local points make
 one RDP wheel notch, 100 pixels in a typical Chromium window, so that at 160% on a 2x display a page
@@ -49,6 +51,11 @@ momentum off again. Windows applications that only scroll by whole notches still
 To see what a gesture consists of, set `NATIVERDP_SCROLL_TRACE` to the absolute path of a file. It gets the
 time, phase, distance and notches of the first 4000 scroll events, and nothing about the pointer,
 windows or keys.
+
+Text, files, folders and pictures can be copied in both directions. Windows programs that cannot paste files
+of a remote clipboard, like many chats, still accept pictures: copy other files to a folder first. Files copied
+in Windows are downloaded when they are pasted in the Finder. macOS may ask once whether the client can read
+files on the desktop or in the documents folder.
 
 Always install a complete package. An installed client whose SDL library alone was replaced showed only
 the top left part of the desktop.

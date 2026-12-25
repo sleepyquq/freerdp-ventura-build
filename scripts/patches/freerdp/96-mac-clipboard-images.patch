@@ -1,0 +1,899 @@
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index f10bea7..5cbaf0b 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -54,6 +54,8 @@ set(SRCS
+     sdl_clip.hpp
+     sdl_clip.cpp
+     sdl_clip_format_selection.hpp
++    sdl_clip_image.hpp
++    sdl_clip_image.cpp
+     sdl_web_clip_offers.hpp
+     sdl_context.hpp
+     sdl_context.cpp
+@@ -153,6 +155,11 @@ else()
+ endif()
+ set_target_properties(SDL3::Headers PROPERTIES SYSTEM TRUE)
+ 
++if(APPLE)
++  # sdl_clip_image.cpp
++  list(APPEND LIBS "-framework CoreFoundation" "-framework CoreGraphics" "-framework ImageIO")
++endif()
++
+ include_directories(${CMAKE_CURRENT_BINARY_DIR})
+ 
+ addtargetwithresourcefile(${MODULE_NAME} "${WIN32_GUI_FLAG}" "${PROJECT_VERSION}" SRCS)
+@@ -224,6 +231,18 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
+   set_target_properties(TestSDLFrameExchange PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+   add_test(NAME TestSDLFrameExchange COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLFrameExchange)
+ 
++  if(APPLE)
++    # the C++ compiler knows Objective-C++ by the name of the file
++    set_source_files_properties(test/TestSDLClipMac.mm PROPERTIES LANGUAGE CXX)
++    add_executable(TestSDLClipMac test/TestSDLClipMac.mm ${FRAME_TEST_SRCS})
++    target_link_libraries(TestSDLClipMac PRIVATE ${LIBS} "-framework AppKit")
++    target_include_directories(TestSDLClipMac PRIVATE $<TARGET_PROPERTY:${MODULE_NAME},INCLUDE_DIRECTORIES>)
++    target_compile_definitions(TestSDLClipMac PRIVATE $<TARGET_PROPERTY:${MODULE_NAME},COMPILE_DEFINITIONS>)
++    target_link_options(TestSDLClipMac PRIVATE $<TARGET_PROPERTY:${MODULE_NAME},LINK_OPTIONS>)
++    set_target_properties(TestSDLClipMac PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
++    add_test(NAME TestSDLClipMac COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLClipMac)
++  endif()
++
+   add_executable(TestSDLDisplayOffsets test/TestSDLDisplayOffsets.cpp)
+   target_link_libraries(TestSDLDisplayOffsets PRIVATE freerdp SDL3::Headers)
+   set_target_properties(TestSDLDisplayOffsets PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+diff --git a/client/SDL/SDL3/sdl_clip.cpp b/client/SDL/SDL3/sdl_clip.cpp
+index 112d313..0c98908 100644
+--- a/client/SDL/SDL3/sdl_clip.cpp
++++ b/client/SDL/SDL3/sdl_clip.cpp
+@@ -34,6 +34,12 @@
+ #include "sdl_clip.hpp"
+ #include "sdl_context.hpp"
+ 
++#if defined(__APPLE__)
++#include <system_error>
++#include <thread>
++#include "sdl_clip_image.hpp"
++#endif
++
+ #if defined(__EMSCRIPTEN__)
+ #include <mutex>
+ class sdlClip;
+@@ -232,6 +238,9 @@ sdlClip::sdlClip(SdlContext* sdl)
+ 	std::stringstream ss;
+ 	ss << s_mime_freerdp_update << "-" << _uuid;
+ 	_mime_uuid = ss.str();
++#if defined(__APPLE__)
++	_image_answer->clip = this;
++#endif
+ }
+ 
+ sdlClip::~sdlClip()
+@@ -242,6 +251,12 @@ sdlClip::~sdlClip()
+ 		if (s_web_clip == this)
+ 			s_web_clip = nullptr;
+ 	}
++#endif
++#if defined(__APPLE__)
++	{
++		std::scoped_lock image(_image_answer->lock);
++		_image_answer->clip = nullptr;
++	}
+ #endif
+ 	cliprdr_file_context_free(_file);
+ 	ClipboardDestroy(_system);
+@@ -289,6 +304,13 @@ bool sdlClip::uninit(CliprdrClientContext* clip)
+ 		if (s_web_clip == this)
+ 			s_web_clip = nullptr;
+ 	}
++#endif
++#if defined(__APPLE__)
++	{
++		/* before the locks below, which an answer takes after this one */
++		std::scoped_lock image(_image_answer->lock);
++		_image_answer->serial++;
++	}
+ #endif
+ 	ClipboardLockGuard systemlock(_system);
+ 	std::scoped_lock lock(_lock);
+@@ -431,11 +453,31 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
+ 	bool imgPushed = false;
+ 	bool filePushed = false;
+ 
++#if defined(__APPLE__)
++	/* The Finder adds the names of copied files as text. Programs that can not paste the files of a
++	 * remote clipboard, like many chats, would paste the names: do not offer them. A single image
++	 * is offered as a picture too, which those programs can paste. */
++	const bool files = std::any_of(mime_types, mime_types + nformats, [](const char* mime)
++	                               { return mime && (strcmp(mime, s_type_file_url) == 0); });
++	bool imageFile = false;
++	if (files)
++	{
++		size_t size = 0;
++		const std::shared_ptr<char> uris(cliprdr_file_context_get_local_uri_list(_file, &size),
++		                                 free);
++		imageFile = uris && sdl_clip_image::isImageFile({ uris.get(), size });
++	}
++#endif
++
+ 	for (size_t i = 0; i < nformats; i++)
+ 	{
+ 		std::string local_mime = clipboard_mime_formats[i];
+ 		WLog_Print(_log, WLOG_TRACE, " - %s", local_mime.c_str());
+ 
++#if defined(__APPLE__)
++		if (files && (mime_is_text(local_mime) || mime_is_html(local_mime)))
++			continue;
++#endif
+ 		if (std::find(s_mime_text().begin(), s_mime_text().end(), local_mime) !=
+ 		    s_mime_text().end())
+ 		{
+@@ -477,7 +519,11 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
+ 				if (winpr_image_format_is_supported(WINPR_IMAGE_PNG))
+ 					clientFormatNames.emplace_back(mime_png);
+ 
++#if !defined(__APPLE__)
++				/* On macOS there always is a CF_DIB (answerWithImage), and not every program that
++				 * prefers HTML can show an image inside it */
+ 				clientFormatNames.emplace_back(s_type_HtmlFormat);
++#endif
+ 				imgPushed = true;
+ 			}
+ 			clientFormatNames.emplace_back(local_mime);
+@@ -492,6 +538,11 @@ bool sdlClip::handleEvent(const SDL_ClipboardEvent& ev)
+ 		}
+ 	}
+ 
++#if defined(__APPLE__)
++	if (imageFile && !imgPushed)
++		clientFormats.push_back({ CF_DIB, nullptr });
++#endif
++
+ #if defined(_WIN32)
+ 	sdl_clip_format_selection::appendWindowsFileFormats(clientFormatNames, nativeFiles != nullptr,
+ 	                                                    filePushed);
+@@ -1106,6 +1157,69 @@ UINT sdlClip::ReceiveFormatDataRequest(CliprdrClientContext* context,
+ 	return CHANNEL_RC_OK;
+ }
+ 
++#if defined(__APPLE__)
++/* Answer a request for CF_DIB with the image on the clipboard, or with the only file on it if that
++ * is an image. Returns false if there is none, the request is still open then. */
++bool sdlClip::answerWithImage()
++{
++	if (ownsClipboard())
++		return false;
++
++	std::string uris;
++	{
++		size_t size = 0;
++		const std::shared_ptr<char> list(cliprdr_file_context_get_local_uri_list(_file, &size),
++		                                 free);
++		if (list && sdl_clip_image::isImageFile({ list.get(), size }))
++			uris.assign(list.get(), size);
++	}
++
++	size_t size = 0;
++	std::shared_ptr<void> data;
++	if (uris.empty())
++	{
++		const char* mime = firstOffered(localMimeTypes(), sdl_clip_image::mimeTypes());
++		if (mime)
++			data = std::shared_ptr<void>(SDL_GetClipboardData(mime, &size), SDL_free);
++		if (!data)
++			return false;
++	}
++
++	uint64_t serial = 0;
++	{
++		std::scoped_lock lock(_image_answer->lock);
++		serial = ++_image_answer->serial;
++	}
++	try
++	{
++		std::thread(
++		    [answer = _image_answer, serial, uris, data, size]()
++		    {
++			    const auto dib = uris.empty() ? sdl_clip_image::dibFromData(data.get(), size)
++			                                  : sdl_clip_image::dibFromFile(uris);
++			    std::scoped_lock lock(answer->lock);
++			    if (!answer->clip || (answer->serial != serial))
++				    return;
++			    auto clip = answer->clip;
++			    std::scoped_lock cliplock(clip->_lock);
++			    if (!clip->_ctx)
++				    return;
++			    if (dib.empty())
++				    WLog_Print(clip->_log, WLOG_WARN, "could not read the image on the clipboard");
++			    if (clip->SendDataResponse(dib.empty() ? nullptr : dib.data(), dib.size()) !=
++			        CHANNEL_RC_OK)
++				    WLog_Print(clip->_log, WLOG_WARN, "failed to send clipboard data response");
++		    })
++		    .detach();
++	}
++	catch (const std::system_error&)
++	{
++		return false;
++	}
++	return true;
++}
++#endif
++
+ void sdlClip::handleDataRequests()
+ {
+ 	for (;;)
+@@ -1121,6 +1235,11 @@ void sdlClip::handleDataRequests()
+ 				continue;
+ 		}
+ 
++#if defined(__APPLE__)
++		if ((formatId == CF_DIB) && answerWithImage())
++			continue;
++#endif
++
+ 		uint32_t len = 0;
+ 		auto data = getLocalData(formatId, len);
+ 		std::scoped_lock lock(_lock);
+diff --git a/client/SDL/SDL3/sdl_clip.hpp b/client/SDL/SDL3/sdl_clip.hpp
+index d21c4fc..f56b372 100644
+--- a/client/SDL/SDL3/sdl_clip.hpp
++++ b/client/SDL/SDL3/sdl_clip.hpp
+@@ -20,6 +20,9 @@
+ 
+ #pragma once
+ 
++#include <memory>
++#include <mutex>
++#include <string>
+ #include <utility>
+ #include <vector>
+ #include <atomic>
+@@ -170,6 +173,19 @@ class sdlClip
+ 	 * waiting for the server (a local application is reading our offer of server data) */
+ 	std::deque<uint32_t> _server_requests;
+ 	bool _reading_server = false;
++#if defined(__APPLE__)
++	/* An image of the local clipboard is converted on a thread of its own. macOS may ask the user
++	 * whether this program can read the file, so that can take any time, and outlive the channel
++	 * and this object. */
++	struct ImageAnswer
++	{
++		std::mutex lock;
++		sdlClip* clip = nullptr;
++		uint64_t serial = 0; /* of the request to answer, older ones are given up */
++	};
++	std::shared_ptr<ImageAnswer> _image_answer = std::make_shared<ImageAnswer>();
++	[[nodiscard]] bool answerWithImage();
++#endif
+ 	std::string _uuid;
+ 	std::string _mime_uuid;
+ };
+diff --git a/client/SDL/SDL3/sdl_clip_image.cpp b/client/SDL/SDL3/sdl_clip_image.cpp
+new file mode 100644
+index 0000000..81c371e
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_clip_image.cpp
+@@ -0,0 +1,214 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * SDL Client: images on the macOS clipboard for Windows
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "sdl_clip_image.hpp"
++
++#if defined(__APPLE__)
++
++#include <algorithm>
++#include <cctype>
++#include <cmath>
++#include <memory>
++#include <new>
++
++#include <CoreFoundation/CoreFoundation.h>
++#include <CoreGraphics/CoreGraphics.h>
++#include <ImageIO/ImageIO.h>
++
++namespace
++{
++	struct Release
++	{
++		void operator()(const void* ref) const
++		{
++			CFRelease(ref);
++		}
++	};
++	template <typename T> using Ref = std::unique_ptr<std::remove_pointer_t<T>, Release>;
++
++	/* A larger photo is scaled down: uncompressed, this many pixels are 48 MB to send already */
++	constexpr double MaxPixels = 16e6;
++	constexpr size_t HeaderSize = 40;
++
++	[[nodiscard]] std::string firstUri(const std::string& list, size_t* count)
++	{
++		std::string first;
++		size_t found = 0;
++		for (size_t pos = 0; pos < list.size();)
++		{
++			const auto end = std::min(list.find_first_of("\r\n", pos), list.size());
++			if ((end > pos) && (list[pos] != '#'))
++			{
++				if (found++ == 0)
++					first = list.substr(pos, end - pos);
++			}
++			pos = end + 1;
++		}
++		if (count)
++			*count = found;
++		return first;
++	}
++
++	void put(std::vector<uint8_t>& out, size_t at, uint32_t value, size_t bytes)
++	{
++		for (size_t x = 0; x < bytes; x++)
++			out[at + x] = static_cast<uint8_t>(value >> (8 * x));
++	}
++
++	[[nodiscard]] double number(CFDictionaryRef properties, CFStringRef key)
++	{
++		double value = 0.0;
++		const auto ref = static_cast<CFNumberRef>(CFDictionaryGetValue(properties, key));
++		if (ref)
++			CFNumberGetValue(ref, kCFNumberDoubleType, &value);
++		return value;
++	}
++
++	/* The first image, upright and not too large */
++	[[nodiscard]] Ref<CGImageRef> load(CGImageSourceRef source)
++	{
++		const Ref<CFDictionaryRef> properties(CGImageSourceCopyPropertiesAtIndex(source, 0, nullptr));
++		if (!properties)
++			return nullptr;
++		const double w = number(properties.get(), kCGImagePropertyPixelWidth);
++		const double h = number(properties.get(), kCGImagePropertyPixelHeight);
++		const double orientation = number(properties.get(), kCGImagePropertyOrientation);
++		if ((w < 1.0) || (h < 1.0))
++			return nullptr;
++		if ((orientation <= 1.0) && (w * h <= MaxPixels))
++			return Ref<CGImageRef>(CGImageSourceCreateImageAtIndex(source, 0, nullptr));
++
++		const int longest =
++		    static_cast<int>(std::max(w, h) * std::min(1.0, std::sqrt(MaxPixels / (w * h))));
++		const Ref<CFNumberRef> size(CFNumberCreate(nullptr, kCFNumberIntType, &longest));
++		const void* keys[] = { kCGImageSourceCreateThumbnailFromImageAlways,
++			                   kCGImageSourceCreateThumbnailWithTransform,
++			                   kCGImageSourceThumbnailMaxPixelSize };
++		const void* values[] = { kCFBooleanTrue, kCFBooleanTrue, size.get() };
++		const Ref<CFDictionaryRef> options(CFDictionaryCreate(nullptr, keys, values, 3,
++		                                                      &kCFTypeDictionaryKeyCallBacks,
++		                                                      &kCFTypeDictionaryValueCallBacks));
++		return Ref<CGImageRef>(CGImageSourceCreateThumbnailAtIndex(source, 0, options.get()));
++	}
++
++	[[nodiscard]] std::vector<uint8_t> convert(CGImageSourceRef source)
++	{
++		const auto image = source ? load(source) : nullptr;
++		if (!image)
++			return {};
++		const size_t w = CGImageGetWidth(image.get());
++		const size_t h = CGImageGetHeight(image.get());
++		if ((w == 0) || (h == 0) || (w > INT16_MAX) || (h > INT16_MAX))
++			return {};
++
++		/* CF_DIB has no transparency everywhere: put the image on white */
++		const Ref<CGColorSpaceRef> space(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
++		const uint32_t layout = static_cast<uint32_t>(kCGImageAlphaNoneSkipFirst) |
++		                        static_cast<uint32_t>(kCGBitmapByteOrder32Little);
++		const Ref<CGContextRef> context(
++		    CGBitmapContextCreate(nullptr, w, h, 8, 0, space.get(), layout));
++		if (!context)
++			return {};
++		const CGRect all = CGRectMake(0, 0, static_cast<CGFloat>(w), static_cast<CGFloat>(h));
++		CGContextSetRGBFillColor(context.get(), 1, 1, 1, 1);
++		CGContextFillRect(context.get(), all);
++		CGContextDrawImage(context.get(), all, image.get());
++		const auto pixels = static_cast<const uint8_t*>(CGBitmapContextGetData(context.get()));
++		const size_t stride = CGBitmapContextGetBytesPerRow(context.get());
++		if (!pixels)
++			return {};
++
++		/* BITMAPINFOHEADER, then the rows from the bottom up, each a multiple of 4 bytes */
++		const size_t row = (w * 3 + 3) / 4 * 4;
++		std::vector<uint8_t> dib(HeaderSize + row * h);
++		put(dib, 0, HeaderSize, 4);
++		put(dib, 4, static_cast<uint32_t>(w), 4);
++		put(dib, 8, static_cast<uint32_t>(h), 4);
++		put(dib, 12, 1, 2);
++		put(dib, 14, 24, 2);
++		put(dib, 20, static_cast<uint32_t>(row * h), 4);
++		for (size_t y = 0; y < h; y++)
++		{
++			const uint8_t* src = &pixels[(h - 1 - y) * stride];
++			uint8_t* dst = &dib[HeaderSize + y * row];
++			for (size_t x = 0; x < w; x++)
++			{
++				dst[3 * x] = src[4 * x];
++				dst[3 * x + 1] = src[4 * x + 1];
++				dst[3 * x + 2] = src[4 * x + 2];
++			}
++		}
++		return dib;
++	}
++}
++
++const std::vector<const char*>& sdl_clip_image::mimeTypes()
++{
++	static const std::vector<const char*> types{ "image/png", "image/tiff" };
++	return types;
++}
++
++bool sdl_clip_image::isImageFile(const std::string& uriList)
++{
++	size_t count = 0;
++	const auto uri = firstUri(uriList, &count);
++	const auto dot = uri.find_last_of("./");
++	if ((count != 1) || (dot == std::string::npos) || (uri[dot] != '.'))
++		return false;
++	auto extension = uri.substr(dot + 1);
++	std::transform(extension.begin(), extension.end(), extension.begin(),
++	               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++	static const std::vector<std::string> known{ "png",  "jpg",  "jpeg", "tif", "tiff",
++		                                         "heic", "heif", "gif",  "bmp", "webp" };
++	return std::find(known.begin(), known.end(), extension) != known.end();
++}
++
++std::vector<uint8_t> sdl_clip_image::dibFromData(const void* data, size_t size)
++{
++	try
++	{
++		const Ref<CFDataRef> copy(CFDataCreate(nullptr, static_cast<const UInt8*>(data),
++		                                       static_cast<CFIndex>(size)));
++		const Ref<CGImageSourceRef> source(
++		    copy ? CGImageSourceCreateWithData(copy.get(), nullptr) : nullptr);
++		return convert(source.get());
++	}
++	catch (const std::bad_alloc&)
++	{
++		return {};
++	}
++}
++
++std::vector<uint8_t> sdl_clip_image::dibFromFile(const std::string& uriList)
++{
++	try
++	{
++		const auto uri = firstUri(uriList, nullptr);
++		const Ref<CFURLRef> url(CFURLCreateWithBytes(
++		    nullptr, reinterpret_cast<const UInt8*>(uri.data()), static_cast<CFIndex>(uri.size()),
++		    kCFStringEncodingUTF8, nullptr));
++		const Ref<CGImageSourceRef> source(
++		    url ? CGImageSourceCreateWithURL(url.get(), nullptr) : nullptr);
++		return convert(source.get());
++	}
++	catch (const std::bad_alloc&)
++	{
++		return {};
++	}
++}
++
++#endif
+diff --git a/client/SDL/SDL3/sdl_clip_image.hpp b/client/SDL/SDL3/sdl_clip_image.hpp
+new file mode 100644
+index 0000000..50644c2
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_clip_image.hpp
+@@ -0,0 +1,41 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * SDL Client: images on the macOS clipboard for Windows
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++/* Screenshots are PNG, other programs copy TIFF, and Windows wants a CF_DIB. What macOS can read is
++ * converted with its own ImageIO, without another library. */
++namespace sdl_clip_image
++{
++	/** @brief The MIME types of images to look for on the clipboard, best one first */
++	[[nodiscard]] const std::vector<const char*>& mimeTypes();
++
++	/** @brief If a text/uri-list has exactly one file, and that is an image by its name */
++	[[nodiscard]] bool isImageFile(const std::string& uriList);
++
++	/** @brief A CF_DIB with 24 bits a pixel of an image in memory, empty if that failed */
++	[[nodiscard]] std::vector<uint8_t> dibFromData(const void* data, size_t size);
++
++	/** @brief The same of the first file of a text/uri-list. Can wait for the user, whom macOS may
++	 *  ask if this program may read the folder: not for the main thread. */
++	[[nodiscard]] std::vector<uint8_t> dibFromFile(const std::string& uriList);
++}
+diff --git a/client/SDL/SDL3/test/TestSDLClipMac.mm b/client/SDL/SDL3/test/TestSDLClipMac.mm
+new file mode 100644
+index 0000000..bb42ed5
+--- /dev/null
++++ b/client/SDL/SDL3/test/TestSDLClipMac.mm
+@@ -0,0 +1,356 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * SDL Client: what Windows is offered and gets from the macOS clipboard
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#define SDL_MAIN_HANDLED
++#import <AppKit/AppKit.h>
++#import <ImageIO/ImageIO.h>
++
++#include <SDL3/SDL_main.h>
++
++#include "../sdl_clip.hpp"
++#include "../sdl_clip_image.hpp"
++
++#include <freerdp/client.h>
++#include <freerdp/utils/cliprdr_utils.h>
++#include <winpr/string.h>
++
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <mutex>
++#include <thread>
++#include <tuple>
++#include <string>
++#include <vector>
++
++/* The channel: keeps what the client sends to the server */
++static std::mutex s_lock;
++static std::vector<CliprdrFormat> s_formats;
++static std::vector<uint8_t> s_response;
++static std::atomic<int> s_lists{ 0 };
++static std::atomic<int> s_responses{ 0 };
++
++static UINT caps([[maybe_unused]] CliprdrClientContext* c,
++                 [[maybe_unused]] const CLIPRDR_CAPABILITIES* p)
++{
++	return CHANNEL_RC_OK;
++}
++
++static UINT formatList([[maybe_unused]] CliprdrClientContext* c, const CLIPRDR_FORMAT_LIST* list)
++{
++	const std::scoped_lock lock(s_lock);
++	s_formats.clear();
++	for (UINT32 x = 0; x < list->numFormats; x++)
++		s_formats.emplace_back(list->formats[x].formatId, list->formats[x].formatName);
++	s_lists++;
++	return CHANNEL_RC_OK;
++}
++
++static UINT dataResponse([[maybe_unused]] CliprdrClientContext* c,
++                         const CLIPRDR_FORMAT_DATA_RESPONSE* r)
++{
++	const std::scoped_lock lock(s_lock);
++	s_response.assign(r->requestedFormatData, r->requestedFormatData + r->common.dataLen);
++	s_responses++;
++	return CHANNEL_RC_OK;
++}
++
++[[nodiscard]] static bool expect(bool value, const char* test, const char* message)
++{
++	if (!value)
++		(void)fprintf(stderr, "FAIL: %s: %s\n", test, message);
++	return value;
++}
++
++static void pump(sdlClip& clip, const std::atomic<int>& counter, int before)
++{
++	const Uint64 end = SDL_GetTicks() + 5000;
++	while ((counter == before) && (SDL_GetTicks() < end))
++	{
++		SDL_Event event;
++		while (SDL_PollEvent(&event))
++		{
++			if ((event.type == SDL_EVENT_CLIPBOARD_UPDATE) && !clip.handleEvent(event.clipboard))
++				(void)fprintf(stderr, "handleEvent failed\n");
++		}
++		SDL_Delay(5);
++	}
++}
++
++[[nodiscard]] static bool offered(uint32_t id)
++{
++	const std::scoped_lock lock(s_lock);
++	return sdl_clip_format_selection::advertised(s_formats, id);
++}
++
++[[nodiscard]] static uint32_t named(const char* name)
++{
++	const std::scoped_lock lock(s_lock);
++	return sdl_clip_format_selection::formatIdForName(s_formats, name);
++}
++
++/* Windows pastes: ask for a format, from a thread as the channel does */
++[[nodiscard]] static std::vector<uint8_t> paste(sdlClip& clip, CliprdrClientContext& ctx, uint32_t id)
++{
++	CLIPRDR_FORMAT_DATA_REQUEST request = {};
++	request.requestedFormatId = id;
++	const int before = s_responses;
++	std::thread channel([&] { std::ignore = ctx.ServerFormatDataRequest(&ctx, &request); });
++	pump(clip, s_responses, before);
++	channel.join();
++	if (s_responses == before)
++		return {};
++	const std::scoped_lock lock(s_lock);
++	return s_response;
++}
++
++static constexpr size_t W = 37;
++static constexpr size_t H = 21;
++
++/* Every pixel tells its place. The left column is transparent. */
++[[nodiscard]] static CGImageRef picture() CF_RETURNS_RETAINED
++{
++	std::vector<uint8_t> px(W * H * 4);
++	for (size_t y = 0; y < H; y++)
++	{
++		for (size_t x = 0; x < W; x++)
++		{
++			uint8_t* p = &px[(y * W + x) * 4];
++			if (x > 0)
++			{
++				p[0] = static_cast<uint8_t>(x * 6);
++				p[1] = static_cast<uint8_t>(y * 12);
++				p[2] = 200;
++				p[3] = 255;
++			}
++		}
++	}
++	CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++	CGContextRef context = CGBitmapContextCreate(px.data(), W, H, 8, W * 4, space,
++	                                             kCGImageAlphaPremultipliedLast);
++	CGImageRef image = CGBitmapContextCreateImage(context);
++	CGContextRelease(context);
++	CGColorSpaceRelease(space);
++	return image;
++}
++
++[[nodiscard]] static NSData* encode(NSString* type, int orientation)
++{
++	NSMutableData* data = [NSMutableData data];
++	CGImageRef image = picture();
++	CGImageDestinationRef out =
++	    CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data, (__bridge CFStringRef)type, 1, nullptr);
++	NSDictionary* properties = @{(__bridge NSString*)kCGImagePropertyOrientation : @(orientation)};
++	CGImageDestinationAddImage(out, image, (__bridge CFDictionaryRef)properties);
++	const bool ok = CGImageDestinationFinalize(out);
++	CFRelease(out);
++	CGImageRelease(image);
++	return ok ? data : nil;
++}
++
++[[nodiscard]] static bool near(int a, int b)
++{
++	return std::abs(a - b) <= 2;
++}
++
++[[nodiscard]] static bool isPicture(const std::vector<uint8_t>& dib, const char* test)
++{
++	const size_t row = (W * 3 + 3) / 4 * 4;
++	if (!expect(dib.size() == 40 + row * H, test, "a CF_DIB of the right size"))
++		return false;
++	BITMAPINFOHEADER header = {};
++	memcpy(&header, dib.data(), sizeof(header));
++	if (!expect((header.biSize == 40) && (header.biWidth == W) && (header.biHeight == H) &&
++	                (header.biPlanes == 1) && (header.biBitCount == 24) && (header.biCompression == 0),
++	            test, "the header"))
++		return false;
++	for (size_t y = 0; y < H; y++)
++	{
++		for (size_t x = 0; x < W; x++)
++		{
++			const uint8_t* p = &dib[40 + (H - 1 - y) * row + 3 * x];
++			const bool same = (x == 0) ? (near(p[0], 255) && near(p[1], 255) && near(p[2], 255))
++			                           : (near(p[2], static_cast<int>(x * 6)) &&
++			                              near(p[1], static_cast<int>(y * 12)) && near(p[0], 200));
++			if (!expect(same, test, "every pixel, transparent ones white"))
++			{
++				(void)fprintf(stderr, "  at %zu,%zu: %d %d %d\n", x, y, p[2], p[1], p[0]);
++				return false;
++			}
++		}
++	}
++	return true;
++}
++
++/* Copied by another program while the client stays in front */
++static void copy(sdlClip& clip, void (^write)(NSPasteboard*))
++{
++	const int before = s_lists;
++	NSPasteboard* pasteboard = [NSPasteboard generalPasteboard];
++	[pasteboard clearContents];
++	write(pasteboard);
++	pump(clip, s_lists, before);
++}
++
++/* As the Finder does: the file, and its name as text */
++static void copyFile(sdlClip& clip, NSURL* url)
++{
++	copy(clip, ^(NSPasteboard* pasteboard) {
++	  NSPasteboardItem* item = [NSPasteboardItem new];
++	  [item setString:url.absoluteString forType:NSPasteboardTypeFileURL];
++	  [item setString:url.lastPathComponent forType:NSPasteboardTypeString];
++	  [pasteboard writeObjects:@[ item ]];
++	});
++}
++
++[[nodiscard]] static bool pastesFile(sdlClip& clip, CliprdrClientContext& ctx, NSURL* url,
++                                     const char* test)
++{
++	const uint32_t id = named("FileGroupDescriptorW");
++	if (!expect(id != 0, test, "the file is offered"))
++		return false;
++	const auto list = paste(clip, ctx, id);
++	FILEDESCRIPTORW* files = nullptr;
++	UINT32 count = 0;
++	if (!expect((cliprdr_parse_file_list(list.data(), static_cast<UINT32>(list.size()), &files, &count) == 0) &&
++	                (count == 1),
++	            test, "one file"))
++		return false;
++	char* name = ConvertWCharToUtf8Alloc(files[0].cFileName, nullptr);
++	const bool rc = expect(name && [@(name).precomposedStringWithCanonicalMapping
++	                                   isEqualToString:url.lastPathComponent.precomposedStringWithCanonicalMapping],
++	                       test, "its name");
++	free(name);
++	free(files);
++	return rc;
++}
++
++[[nodiscard]] static bool run(sdlClip& clip, CliprdrClientContext& ctx)
++{
++	NSData* png = encode(@"public.png", 1);
++	NSData* tiff = encode(@"public.tiff", 1);
++	bool rc = expect(png && tiff, "setup", "encode");
++
++	copy(clip, ^(NSPasteboard* p) {
++	  [p setData:png forType:NSPasteboardTypePNG];
++	});
++	rc &= expect(offered(CF_DIB) && !offered(CF_UNICODETEXT) && (named("HTML Format") == 0),
++	             "screenshot", "a picture is offered and nothing else");
++	rc &= isPicture(paste(clip, ctx, CF_DIB), "screenshot");
++
++	copy(clip, ^(NSPasteboard* p) {
++	  [p setData:tiff forType:NSPasteboardTypeTIFF];
++	});
++	rc &= expect(offered(CF_DIB), "TIFF", "a picture is offered");
++	rc &= isPicture(paste(clip, ctx, CF_DIB), "TIFF");
++
++	NSURL* folder = [NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES];
++	NSURL* shot = [folder URLByAppendingPathComponent:@"截屏 2026-12-25 100%.png"];
++	NSURL* note = [folder URLByAppendingPathComponent:@"notes.txt"];
++	rc &= expect([png writeToURL:shot atomically:YES] &&
++	                 [[@"text" dataUsingEncoding:NSUTF8StringEncoding] writeToURL:note atomically:YES],
++	             "setup", "write files");
++
++	copyFile(clip, shot);
++	rc &= expect(!offered(CF_UNICODETEXT) && !offered(CF_TEXT), "screenshot file",
++	             "its name is not offered as text");
++	rc &= expect(offered(CF_DIB), "screenshot file", "a picture is offered");
++	rc &= isPicture(paste(clip, ctx, CF_DIB), "screenshot file");
++	rc &= pastesFile(clip, ctx, shot, "screenshot file");
++
++	copyFile(clip, note);
++	rc &= expect(!offered(CF_DIB) && !offered(CF_UNICODETEXT), "text file", "only the file is offered");
++	rc &= pastesFile(clip, ctx, note, "text file");
++
++	copy(clip, ^(NSPasteboard* p) {
++	  [p setString:@"你好 text" forType:NSPasteboardTypeString];
++	});
++	rc &= expect(offered(CF_UNICODETEXT) && !offered(CF_DIB), "text", "text is offered");
++	const auto text = paste(clip, ctx, CF_UNICODETEXT);
++	NSString* got = [[NSString alloc] initWithBytes:text.data()
++	                                         length:text.size()
++	                                       encoding:NSUTF16LittleEndianStringEncoding];
++	rc &= expect([got hasPrefix:@"你好 text"], "text", "and arrives");
++
++	/* a photo: lying on its side in the file, larger than what is sent, and no image at all */
++	const auto turned = sdl_clip_image::dibFromData(encode(@"public.png", 6).bytes, encode(@"public.png", 6).length);
++	BITMAPINFOHEADER header = {};
++	if (expect(turned.size() > sizeof(header), "turned photo", "converted"))
++		memcpy(&header, turned.data(), sizeof(header));
++	rc &= expect((header.biWidth == H) && (header.biHeight == W), "turned photo", "it is upright");
++	rc &= expect(sdl_clip_image::dibFromData("no image", 8).empty(), "broken image", "gives nothing");
++
++	const std::string one = shot.absoluteString.UTF8String;
++	rc &= expect(sdl_clip_image::isImageFile(one + "\r\n") && !sdl_clip_image::isImageFile(one + "\r\n" + one + "\r\n") &&
++	                 sdl_clip_image::isImageFile("file:///a/IMG_1.HEIC") &&
++	                 !sdl_clip_image::isImageFile("file:///a/b.png/c") && !sdl_clip_image::isImageFile(""),
++	             "file list", "only a single image counts");
++
++	[NSFileManager.defaultManager removeItemAtURL:shot error:nil];
++	[NSFileManager.defaultManager removeItemAtURL:note error:nil];
++	return rc;
++}
++
++int main()
++{
++	@autoreleasepool
++	{
++		setvbuf(stdout, nullptr, _IOLBF, 0);
++		SDL_SetMainReady();
++		SDL_Window* window = nullptr;
++		if (!SDL_Init(SDL_INIT_VIDEO) || !(window = SDL_CreateWindow("clipboard", 320, 200, 0)))
++		{
++			(void)fprintf(stderr, "FAIL: %s\n", SDL_GetError());
++			return EXIT_FAILURE;
++		}
++		SDL_RaiseWindow(window);
++
++		/* only read when data of the server is wanted, which this test does not do */
++		alignas(16) static char unused[16] = {};
++		sdlClip clip(reinterpret_cast<SdlContext*>(unused));
++		RDP_CLIENT_ENTRY_POINTS entry = {};
++		entry.Version = RDP_CLIENT_INTERFACE_VERSION;
++		entry.Size = sizeof(RDP_CLIENT_ENTRY_POINTS_V1);
++		entry.ContextSize = sizeof(rdpClientContext);
++		rdpContext* context = freerdp_client_context_new(&entry);
++		if (!expect(context != nullptr, "setup", "create a context"))
++			return EXIT_FAILURE;
++		CliprdrClientContext ctx = {};
++		ctx.rdpcontext = context;
++		ctx.ClientCapabilities = caps;
++		ctx.ClientFormatList = formatList;
++		ctx.ClientFormatDataResponse = dataResponse;
++		bool rc = expect(clip.init(&ctx), "setup", "init");
++		const CLIPRDR_MONITOR_READY ready = {};
++		rc = rc && expect(ctx.MonitorReady(&ctx, &ready) == CHANNEL_RC_OK, "setup", "ready");
++		CLIPRDR_GENERAL_CAPABILITY_SET general = { CB_CAPSTYPE_GENERAL, 12, CB_CAPS_VERSION_2,
++			                                       CB_USE_LONG_FORMAT_NAMES | CB_STREAM_FILECLIP_ENABLED |
++			                                           CB_FILECLIP_NO_FILE_PATHS | CB_HUGE_FILE_SUPPORT_ENABLED };
++		const CLIPRDR_CAPABILITIES capabilities = { { CB_CLIP_CAPS, 0, 0 }, 1,
++			                                        reinterpret_cast<CLIPRDR_CAPABILITY_SET*>(&general) };
++		rc = rc && expect(ctx.ServerCapabilities(&ctx, &capabilities) == CHANNEL_RC_OK, "setup", "capabilities");
++		pump(clip, s_lists, 0);
++		rc = rc && run(clip, ctx);
++		rc &= expect(clip.uninit(&ctx), "setup", "uninit");
++		freerdp_client_context_free(context);
++		SDL_DestroyWindow(window);
++		SDL_Quit();
++		if (rc)
++			(void)printf("ok: screenshots, image files, other files and text\n");
++		return rc ? EXIT_SUCCESS : EXIT_FAILURE;
++	}
++}

@@ -1,0 +1,27 @@
+diff --git a/src/video/cocoa/SDL_cocoaevents.m b/src/video/cocoa/SDL_cocoaevents.m
+index 59db273..cd4c091 100644
+--- a/src/video/cocoa/SDL_cocoaevents.m
++++ b/src/video/cocoa/SDL_cocoaevents.m
+@@ -591,8 +591,22 @@ Uint64 Cocoa_GetEventTimestamp(NSTimeInterval nsTimestamp)
+     return timestamp;
+ }
+ 
++/* A window only checks the clipboard when it becomes active. A screenshot is copied while it is, and would
++ * not be noticed before the user goes to another program and back. */
++static void Cocoa_PollClipboard(SDL_VideoDevice *_this)
++{
++    static Uint64 last;
++    const Uint64 now = SDL_GetTicks();
++    if (now - last >= 500 && [NSApp isActive]) {
++        last = now;
++        Cocoa_CheckClipboardUpdate((__bridge SDL_CocoaVideoData *)_this->internal);
++    }
++}
++
+ int Cocoa_PumpEventsUntilDate(SDL_VideoDevice *_this, NSDate *expiration, bool accumulate)
+ {
++    Cocoa_PollClipboard(_this);
++
+     // Run any existing modal sessions.
+     for (SDL_Window *w = _this->windows; w; w = w->next) {
+         SDL_CocoaWindowData *data = (__bridge SDL_CocoaWindowData *)w->internal;
