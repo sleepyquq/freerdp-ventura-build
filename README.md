@@ -15,3 +15,7 @@ The executable name is recorded in the packaged README. Windows can quantize req
 The optional `scripts/native-rdp` launcher can be placed beside the extracted `FreeRDP.app`. Run `bash native-rdp --show` to verify the available display mode without changing it. Run `bash native-rdp HOST` to request 160% scaling, automatically switch to the native HiDPI display mode, and restore the previous mode when the client exits. Use `RDP_SCALE=150 bash native-rdp HOST` for a standard scale percentage.
 
 Upstream: https://github.com/FreeRDP/FreeRDP
+
+## Optional AWDL session guard
+
+[Setup, checks and rollback](awdl/README.md) for the NativeRDP app bundle on Intel Ventura. This system-wide helper temporarily disables Apple Wireless Direct Link while the bundled FreeRDP client runs. AirDrop and other nearby-device features may be interrupted. The regular FreeRDP build does not install it.

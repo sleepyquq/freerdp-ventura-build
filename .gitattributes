@@ -3,3 +3,5 @@
 *.yml text eol=lf
 *.md text eol=lf
 scripts/native-rdp text eol=lf
+awdl/*.plist text eol=lf
+awdl/*.c text eol=lf
