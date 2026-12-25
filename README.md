@@ -1,8 +1,25 @@
-# FreeRDP for Intel macOS Ventura
+# NativeRDP — optimized FreeRDP for Intel MacBook and macOS Ventura
 
-For the integrated client, launcher, profile import and AWDL service, see
-[one-step deployment](deploy/README.md). Prebuilt deployment archives are
-available on the repository's Releases page.
+A reproducible, patched FreeRDP SDL3 build for older Intel Macs, especially the **12-inch Retina MacBook (2017) running macOS 13 Ventura**. It started as a personal Windows Remote Desktop / cloud desktop setup, where the stock client felt slow and scrolling and Retina rendering needed work. This is not a new graphical RDP client or an official FreeRDP release.
+
+**[Download the latest prebuilt release](https://github.com/sleepyquq/freerdp-ventura-build/releases/latest)** · [Installation and profile setup](deploy/README.md)
+
+## What this build improves
+
+- Native 2304 × 1440 Retina rendering, remote desktop scaling and macOS vertical sync.
+- Apple VideoToolbox H.264 decoding, AVC444 conversion and frame rendering optimizations, plus experimental RDP UDP transport.
+- More natural macOS trackpad scrolling, momentum and cursor handling.
+- Bidirectional text and file clipboard, and pasting Mac screenshots into Windows programs.
+- A reproducible GitHub Actions build, with source patches kept in this repository.
+
+The v1.2.0 client was tested on one Intel Ventura MacBook with a Windows host: display, trackpad, cursor and audio worked, and bidirectional PDF/PNG file transfers passed content-integrity checks. Hardware decoding, UDP, performance and display scaling depend on the host and session. Other Mac models, Apple Silicon and a fresh-system one-step installation have not been validated by this test.
+
+## Choose your setup
+
+- **Use the general FreeRDP build:** follow the build workflow and SDL command-line instructions below. This does not require the personal launcher or AWDL service.
+- **Use the NativeRDP deployment package:** follow the [one-step deployment guide](deploy/README.md) and prepare your own profile file. This personalized launcher expects Tailscale and uses the macOS Keychain. The AWDL helper can affect AirDrop and other nearby-device features. The public package contains no personal profiles or passwords.
+
+## Build and run FreeRDP
 
 This repository builds FreeRDP 3.35.0 using its upstream macOS bundler on GitHub Actions. The source commit is pinned in the workflow. The target is x86-64 and macOS 13.0. The build includes SDL3, Apple VideoToolbox H.264 and experimental RDP UDP multitransport. The build is a local, ad-hoc-signed command-line distribution.
 
