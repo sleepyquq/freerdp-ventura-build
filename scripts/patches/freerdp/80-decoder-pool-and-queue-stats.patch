@@ -1,0 +1,118 @@
+diff --git a/channels/rdpgfx/client/rdpgfx_main.c b/channels/rdpgfx/client/rdpgfx_main.c
+index ece6d13..f06e6c9 100644
+--- a/channels/rdpgfx/client/rdpgfx_main.c
++++ b/channels/rdpgfx/client/rdpgfx_main.c
+@@ -40,6 +40,8 @@
+ #include <freerdp/channels/log.h>
+ #include <freerdp/codec/h264.h>
+ 
++#include <freerdp/utils/perf_stats.h>
++
+ #include "rdpgfx_common.h"
+ #include "rdpgfx_codec.h"
+ 
+@@ -2948,6 +2950,10 @@ static DWORD WINAPI rdpgfx_worker_thread(LPVOID arg)
+ 	while (MessageQueue_Get(gfx->workerQueue, &message) > 0)
+ 	{
+ 		wStream* data = (wStream*)message.wParam;
++		freerdp_perf_since(FREERDP_PERF_QUEUE_DELAY, (UINT64)(ULONG_PTR)message.lParam);
++		const LONG bytes = InterlockedExchangeAdd(&gfx->workerBytes, -(LONG)Stream_Length(data));
++		WINPR_ASSERT(bytes >= 0);
++		WINPR_UNUSED(bytes);
+ 
+ 		/* After an error the channel is about to be closed. After a disconnect nobody waits for
+ 		 * the pictures still queued. */
+@@ -2994,6 +3000,7 @@ static BOOL rdpgfx_worker_start(RDPGFX_PLUGIN* gfx)
+ 
+ 	rdpgfx_worker_stop(gfx);
+ 	gfx->workerError = CHANNEL_RC_OK;
++	gfx->workerBytes = 0;
+ 	if (freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_SynchronousDynamicChannels))
+ 		return TRUE;
+ 
+@@ -3036,8 +3043,13 @@ static UINT rdpgfx_on_data_received(IWTSVirtualChannelCallback* pChannelCallback
+ 	Stream_Copy(data, copy, length);
+ 	Stream_SealLength(copy);
+ 	Stream_ResetPosition(copy);
+-	if (!MessageQueue_Post(gfx->workerQueue, callback, 0, copy, nullptr))
++	const LONG bytes = InterlockedExchangeAdd(&gfx->workerBytes, (LONG)length);
++	freerdp_perf_add(FREERDP_PERF_QUEUE_PDUS, MessageQueue_Size(gfx->workerQueue));
++	freerdp_perf_add(FREERDP_PERF_QUEUE_BYTES, (UINT64)MAX(bytes, 0));
++	if (!MessageQueue_Post(gfx->workerQueue, callback, 0, copy, (void*)(ULONG_PTR)freerdp_perf_now()))
+ 	{
++		const LONG previous = InterlockedExchangeAdd(&gfx->workerBytes, -(LONG)length);
++		WINPR_UNUSED(previous);
+ 		Stream_Release(copy);
+ 		return ERROR_INTERNAL_ERROR;
+ 	}
+diff --git a/channels/rdpgfx/client/rdpgfx_main.h b/channels/rdpgfx/client/rdpgfx_main.h
+index aeeaa4d..caa17e1 100644
+--- a/channels/rdpgfx/client/rdpgfx_main.h
++++ b/channels/rdpgfx/client/rdpgfx_main.h
+@@ -66,6 +66,7 @@ typedef struct
+ 	wMessageQueue* workerQueue;
+ 	wStreamPool* workerPool;
+ 	LONG workerError; /* the first error, reported with the next PDU */
++	LONG workerBytes; /* of the PDUs that wait, for the statistics */
+ } RDPGFX_PLUGIN;
+ 
+ FREERDP_LOCAL UINT logSurfaceCommand(RDPGFX_PLUGIN* gfx, const RDPGFX_SURFACE_COMMAND* cmd);
+diff --git a/libfreerdp/codec/h264_videotoolbox.m b/libfreerdp/codec/h264_videotoolbox.m
+index b1385ea..4315f69 100644
+--- a/libfreerdp/codec/h264_videotoolbox.m
++++ b/libfreerdp/codec/h264_videotoolbox.m
+@@ -381,8 +381,8 @@ static BOOL videotoolbox_ensure_session(H264_CONTEXT *h264, UINT32 ppsId)
+ 		if (status == noErr)
+ 		{
+ 			h264->hwAccel = (hardware == kCFBooleanTrue);
+-			WLog_Print(h264->log, WLOG_DEBUG, "VideoToolbox H.264 decoder: %s",
+-			           h264->hwAccel ? "hardware" : "software");
++			WLog_Print(h264->log, WLOG_DEBUG, "VideoToolbox H.264 decoder: %s, %s",
++			           h264->hwAccel ? "hardware" : "software", sys->nv12 ? "NV12" : "I420");
+ 		}
+ 		if (hardware)
+ 			CFRelease(hardware);
+@@ -449,8 +449,8 @@ static BOOL videotoolbox_map_image(H264_CONTEXT *h264)
+ }
+ 
+ WINPR_ATTR_NODISCARD
+-static int videotoolbox_decompress(H264_CONTEXT *WINPR_RESTRICT h264,
+-                                   const BYTE *WINPR_RESTRICT data, UINT32 size)
++static int videotoolbox_decompress_picture(H264_CONTEXT *WINPR_RESTRICT h264,
++                                           const BYTE *WINPR_RESTRICT data, UINT32 size)
+ {
+ 	WINPR_ASSERT(h264);
+ 	WINPR_ASSERT(data || (size == 0));
+@@ -583,6 +583,18 @@ fail:
+ 	return result;
+ }
+ 
++/* The frameworks may autorelease objects for each picture. The threads that decode have no pool that
++ * is drained before they end, which can be hours later. */
++WINPR_ATTR_NODISCARD
++static int videotoolbox_decompress(H264_CONTEXT *WINPR_RESTRICT h264,
++                                   const BYTE *WINPR_RESTRICT data, UINT32 size)
++{
++	@autoreleasepool
++	{
++		return videotoolbox_decompress_picture(h264, data, size);
++	}
++}
++
+ /* The encoder: VideoToolbox compresses planar 4:2:0 (FreeRDP's I420 frames) into AVCC
+  * (length-prefixed NAL units, the parameter sets kept in the format description); RDP's AVC420
+  * carries an Annex B stream, so the lengths become start codes and SPS/PPS go in front of every
+diff --git a/libfreerdp/primitives/sse/prim_YUV_avx2.c b/libfreerdp/primitives/sse/prim_YUV_avx2.c
+index 3e92d86..befd179 100644
+--- a/libfreerdp/primitives/sse/prim_YUV_avx2.c
++++ b/libfreerdp/primitives/sse/prim_YUV_avx2.c
+@@ -412,8 +412,7 @@ static inline __m128i avx2_load8(const BYTE* p)
+ 	return _mm_loadl_epi64((const __m128i*)p);
+ }
+ 
+-/* 8 samples of a plane from sample x on, every other byte if cs == 2. That reads the byte after the
+- * last sample too, so V, which starts at the second byte, is taken from the pairs instead. */
++/* 8 samples of the U and of the V plane from sample x on, see avx2_load_uv32 */
+ static inline void avx2_load_uv8(const BYTE* pU, const BYTE* pV, size_t x, size_t cs,
+                                  __m128i* WINPR_RESTRICT u, __m128i* WINPR_RESTRICT v)
+ {
