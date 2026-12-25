@@ -68,21 +68,31 @@ for alias in s m p b; do
             case "$key" in
                 RDPHost|RDPCredentialHost)
                     [[ "$value" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "Invalid IPv4 address for profile $alias" >&2; exit 1; }
+                    if ! printf '%s\n' "$value" | awk -F. '{for (i=1;i<=4;i++) if ($i>255) exit 1}'; then
+                        echo "Invalid IPv4 octet for profile $alias" >&2; exit 1
+                    fi
                     ;;
                 RDPCertificate)
                     [[ "$value" =~ ^[[:xdigit:]]{64}$ ]] || { echo "Invalid SHA-256 fingerprint for profile $alias" >&2; exit 1; }
+                    [[ ! "$value" =~ ^0{64}$ ]] || { echo "Replace certificate placeholder for profile $alias" >&2; exit 1; }
+                    ;;
+                RDPUser|RDPCredentialAccount)
+                    [[ -n "$value" ]] || { echo "Empty account for profile $alias" >&2; exit 1; }
                     ;;
             esac
             plutil -insert "RDPProfiles.$alias.$key" -string "$value" "$plist"
             if [[ "$alias" == s ]]; then plutil -insert "$key" -string "$value" "$plist"; fi
-        elif [[ "$key" == RDPHost || "$key" == RDPUser || "$key" == RDPCertificate ]]; then
-            echo "Missing required key $key for profile $alias" >&2; exit 1
+        elif [[ "$key" == RDPHost || "$key" == RDPUser || "$key" == RDPCertificate ]] ||
+             plutil -extract "$alias.$key" xml1 -o /dev/null "$profiles" 2>/dev/null; then
+            echo "Missing or invalid key $key for profile $alias" >&2; exit 1
         fi
     done
     for key in RDPMicrophone RDPCamera; do
         if value=$(plutil -extract "$alias.$key" raw -expect bool "$profiles" 2>/dev/null); then
             plutil -insert "RDPProfiles.$alias.$key" -bool "$value" "$plist"
             if [[ "$alias" == s ]]; then plutil -insert "$key" -bool "$value" "$plist"; fi
+        elif plutil -extract "$alias.$key" xml1 -o /dev/null "$profiles" 2>/dev/null; then
+            echo "Invalid boolean $key for profile $alias" >&2; exit 1
         fi
     done
 done
