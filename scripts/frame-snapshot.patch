@@ -1,0 +1,153 @@
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 0f97e51..f79d93e 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -180,6 +180,8 @@ void SdlContext::cleanup()
+ 	std::unique_lock lock(_critical);
+ 	_windows.clear();
+ 	_dialog.destroy();
++	_pendingDamage.reset();
++	_committed.reset();
+ 	_primary.reset();
+ }
+ 
+@@ -463,6 +465,8 @@ bool SdlContext::createPrimary()
+ 	auto gdi = context()->gdi;
+ 	WINPR_ASSERT(gdi);
+ 
++	_pendingDamage.reset();
++	_committed.reset();
+ 	_primary = SDLSurfacePtr(
+ 	    SDL_CreateSurfaceFrom(static_cast<int>(gdi->width), static_cast<int>(gdi->height),
+ 	                          pixelFormat(), gdi->primary_buffer, static_cast<int>(gdi->stride)),
+@@ -475,6 +479,16 @@ bool SdlContext::createPrimary()
+ 	SDL_FillSurfaceRect(_primary.get(), &surfaceRect,
+ 	                    SDL_MapSurfaceRGBA(_primary.get(), 0, 0, 0, 0xff));
+ 
++	// RAIL and multi-monitor sessions keep their own damage semantics.
++	if (!freerdp_settings_get_bool(context()->settings, FreeRDP_RemoteApplicationMode) &&
++	    !freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon))
++	{
++		_committed.reset(SDL_DuplicateSurface(_primary.get()));
++		if (!_committed)
++			return false;
++		SDL_Log("Desktop frame snapshot enabled (%d x %d)", gdi->width, gdi->height);
++	}
++
+ 	return true;
+ }
+ 
+@@ -768,8 +782,36 @@ BOOL SdlContext::endPaint(rdpContext* context)
+ 		rects.push_back({ rgn.x, rgn.y, rgn.w, rgn.h });
+ 	}
+ 
+-	sdl->push(std::move(rects));
+-	return sdl_push_user_event(SDL_EVENT_USER_UPDATE);
++	// EndPaint is still inside the FreeRDP update lock. Copy only finished
++	// pixels. One pending notification covers all updates until the UI draws.
++	{
++		std::unique_lock guard(sdl->_critical);
++		if (sdl->_committed)
++		{
++			auto src = sdl->_primary.get();
++			auto dst = sdl->_committed.get();
++			const SDL_Rect bounds{ 0, 0, dst->w, dst->h };
++			const bool notified = sdl->_pendingDamage.has_value();
++			for (const auto& rect : rects)
++			{
++				SDL_Rect area{};
++				if (!SDL_GetRectIntersection(&rect, &bounds, &area))
++					continue;
++				if (!SDL_BlitSurface(src, &area, dst, &area))
++					return FALSE;
++				SDL_Rect merged = area;
++				if (sdl->_pendingDamage &&
++				    !SDL_GetRectUnion(&*sdl->_pendingDamage, &area, &merged))
++					return FALSE;
++				sdl->_pendingDamage = merged;
++			}
++			if (notified || !sdl->_pendingDamage)
++				return TRUE;
++		}
++		else
++			sdl->push(std::move(rects));
++	}
++	return sdl_push_user_event(SDL_EVENT_USER_UPDATE, static_cast<void*>(sdl));
+ }
+ 
+ void SdlContext::sdl_client_cleanup(int exit_code, const std::string& error_msg)
+@@ -1044,7 +1086,18 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
+ 	auto size = window.rect();
+ 
+ 	std::unique_lock lock(_critical);
+-	auto surface = _primary.get();
++	auto surface = _committed ? _committed.get() : _primary.get();
++	// Resolve the damage and the pixels in the same critical section.
++	// A resize or exposure requests a complete redraw (empty rects).
++	std::vector<SDL_Rect> batch;
++	if (_committed && !rects.empty())
++	{
++		if (!_pendingDamage)
++			return true;
++		batch.push_back(*_pendingDamage);
++	}
++	const auto& damage = _committed ? batch : rects;
++	_pendingDamage.reset();
+ 
+ 	if (useLocalScale())
+ 	{
+@@ -1061,7 +1114,7 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
+ 
+ 		_localScale = { static_cast<float>(size.w) / static_cast<float>(gdi->width),
+ 			            static_cast<float>(size.h) / static_cast<float>(gdi->height) };
+-		if (!window.drawScaledRects(surface, _localScale, rects))
++		if (!window.drawScaledRects(surface, _localScale, damage))
+ 			return false;
+ 	}
+ 	else
+@@ -1069,7 +1122,7 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
+ 		SDL_Point offset{ 0, 0 };
+ 		if (freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon))
+ 			offset = { window.offsetX(), window.offsetY() };
+-		if (!window.drawRects(surface, offset, rects))
++		if (!window.drawRects(surface, offset, damage))
+ 			return false;
+ 	}
+ 
+@@ -2070,12 +2123,20 @@ bool SdlContext::drawToWindows(const std::vector<SDL_Rect>& rects)
+ 	}
+ 
+ 	if (rects.empty() && !firstShow)
+-		return true;
++	{
++		std::unique_lock guard(_critical);
++		if (!_pendingDamage)
++			return true;
++	}
+ 
+ 	std::vector<SDL_Rect> drawRects = rects;
+ 	{
+ 		std::unique_lock lock(_critical);
+-		if ((drawRects.empty() || firstShow) && _primary)
++		if (_committed && firstShow)
++			drawRects.clear();
++		else if (_committed && _pendingDamage)
++			drawRects = { *_pendingDamage };
++		else if ((drawRects.empty() || firstShow) && _primary)
+ 			drawRects = { { 0, 0, _primary->w, _primary->h } };
+ 	}
+ 
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index 511b6fe..5094d68 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -305,6 +305,9 @@ class SdlContext
+ 	using SDLSurfacePtr = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
+ 
+ 	SDLSurfacePtr _primary;
++	// Desktop only: never hand the UI a live decoder buffer.
++	SDLSurfacePtr _committed{ nullptr, SDL_DestroySurface };
++	std::optional<SDL_Rect> _pendingDamage;
+ 	SDL_FPoint _localScale{ 1.0f, 1.0f };
+ 
+ 	sdlDispContext _disp;

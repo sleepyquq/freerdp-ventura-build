@@ -33,6 +33,7 @@ jobs:
           git -C upstream fetch --depth=1 origin "$FREERDP_COMMIT"
           git -C upstream checkout --detach FETCH_HEAD
           test "$(git -C upstream rev-parse HEAD)" = "$FREERDP_COMMIT"
+          git -C upstream apply ../scripts/frame-snapshot.patch
           python3 scripts/prepare.py upstream/scripts/bundle-mac-os.sh
           bash -n upstream/scripts/bundle-mac-os.sh
       - name: Build native client and dependencies
