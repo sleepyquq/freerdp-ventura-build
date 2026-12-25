@@ -196,10 +196,10 @@ index f270ccc..7b9c061 100644
 +set_property(TARGET TestRdpgfxWorker PROPERTY FOLDER "FreeRDP/Channels/Test")
 diff --git a/channels/rdpgfx/client/test/TestRdpgfxWorker.c b/channels/rdpgfx/client/test/TestRdpgfxWorker.c
 new file mode 100644
-index 0000000..17fdf58
+index 0000000..7fcffd8
 --- /dev/null
 +++ b/channels/rdpgfx/client/test/TestRdpgfxWorker.c
-@@ -0,0 +1,303 @@
+@@ -0,0 +1,304 @@
 +/**
 + * FreeRDP: A Remote Desktop Protocol Implementation
 + * Tests that slow pictures do not block the thread all dynamic channels share
@@ -404,12 +404,13 @@ index 0000000..17fdf58
 +	for (UINT32 x = 1; x <= FRAMES; x++)
 +		EXPECT(send_frame(callback, x) == CHANNEL_RC_OK, "send a frame");
 +	const UINT64 taken = GetTickCount64() - start;
++	const LONG done = InterlockedCompareExchange(&result.frameCount, 0, 0);
 +	(void)printf("%s: %d frames of %d ms held the shared thread for %" PRIu64 " ms\n",
 +	             async ? "worker" : "synchronous", FRAMES, FRAME_MS, taken);
 +	if (async)
-+		EXPECT(taken < FRAMES * FRAME_MS / 2, "the shared thread is free while pictures decode");
++		EXPECT(done < FRAMES, "the shared thread is free while pictures decode");
 +	else
-+		EXPECT(result.frameCount == FRAMES, "synchronous channels process at once");
++		EXPECT(done == FRAMES, "synchronous channels process at once");
 +
 +	/* everything received before the close is still shown and acknowledged, in order */
 +	EXPECT(callback->OnClose(callback) == CHANNEL_RC_OK, "close");
@@ -427,12 +428,14 @@ index 0000000..17fdf58
 +	EXPECT(callback, "open the channel");
 +	result.failAt = 3;
 +
++	/* the error shows with a later frame, on a busy machine much later */
 +	UINT rc = CHANNEL_RC_OK;
-+	for (UINT32 x = 1; (x <= FRAMES) && (rc == CHANNEL_RC_OK); x++)
++	const UINT64 start = GetTickCount64();
++	for (UINT32 x = 1; (rc == CHANNEL_RC_OK) && (GetTickCount64() - start < 20000); x++)
++	{
 +		rc = send_frame(callback, x);
-+	Sleep(5 * FRAME_MS);
-+	if (rc == CHANNEL_RC_OK)
-+		rc = send_frame(callback, FRAMES + 1);
++		Sleep(5);
++	}
 +	EXPECT(rc == ERROR_INTERNAL_ERROR, "the error is reported, which closes the channel");
 +	EXPECT(callback->OnClose(callback) == CHANNEL_RC_OK, "close");
 +	EXPECT(result.frameCount == 3, "nothing is processed after an error");
@@ -447,10 +450,8 @@ index 0000000..17fdf58
 +	for (UINT32 x = 1; x <= FRAMES; x++)
 +		EXPECT(send_frame(callback, x) == CHANNEL_RC_OK, "send a frame");
 +	EXPECT(freerdp_abort_connect_context(context), "disconnect");
-+	const UINT64 start = GetTickCount64();
 +	EXPECT(callback->OnClose(callback) == CHANNEL_RC_OK, "close");
-+	EXPECT(GetTickCount64() - start < FRAMES * FRAME_MS / 2,
-+	       "a disconnect does not wait for the backlog");
++	EXPECT(result.frameCount < FRAMES, "a disconnect does not wait for the backlog");
 +	return TRUE;
 +}
 +
