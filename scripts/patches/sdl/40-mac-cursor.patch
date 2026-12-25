@@ -1,0 +1,65 @@
+diff --git a/src/video/cocoa/SDL_cocoawindow.m b/src/video/cocoa/SDL_cocoawindow.m
+index 18c79a2..e4929b6 100644
+--- a/src/video/cocoa/SDL_cocoawindow.m
++++ b/src/video/cocoa/SDL_cocoawindow.m
+@@ -1810,6 +1810,36 @@ static void Cocoa_SendMouseButtonClicks(SDL_Mouse *mouse, NSEvent *theEvent, SDL
+     [self mouseUp:theEvent];
+ }
+ 
++/* Another program can change the cursor on the screen. The Dock does when the pointer reaches it, also
++ * below a fullscreen window. [NSCursor currentCursor] only knows what this program did, so its arrow
++ * would stay until the application changes the shape. While the pointer moves over the window, set the
++ * cursor again from time to time, that is cheap and shows nothing if it is still there. */
++- (void)reassertCursor:(NSEvent *)theEvent atPoint:(NSPoint)point inView:(NSView *)view
++{
++    static NSTimeInterval last;
++    static BOOL away;
++    const NSTimeInterval now = [theEvent timestamp];
++    if (now - last >= 0.0 && now - last < 0.05) {
++        return;
++    }
++    last = now;
++
++    const NSInteger front = [NSWindow windowNumberAtPoint:[NSEvent mouseLocation] belowWindowWithWindowNumber:0];
++    if (front != [_data.nswindow windowNumber]) {
++        away = YES; // it is over something else, whose cursor is right
++        return;
++    }
++
++    const BOOL edge = !NSPointInRect(point, NSInsetRect([view bounds], 8, 8));
++    if (away && !edge) {
++        // Back from where the Dock is. Its arrow is likely to be there already: setting an arrow here
++        // too, once, makes sure that AppKit sees a change.
++        [[NSCursor arrowCursor] set];
++    }
++    [Cocoa_GetDesiredCursor() set];
++    away = edge;
++}
++
+ - (void)mouseMoved:(NSEvent *)theEvent
+ {
+     if (Cocoa_HandlePenEvent(_data, theEvent)) {
+@@ -1837,13 +1867,16 @@ static void Cocoa_SendMouseButtonClicks(SDL_Mouse *mouse, NSEvent *theEvent, SDL
+     contentView = _data.sdlContentView;
+     point = [theEvent locationInWindow];
+ 
+-    if ([contentView mouse:[contentView convertPoint:point fromView:nil] inRect:[contentView bounds]] &&
+-        [NSCursor currentCursor] != Cocoa_GetDesiredCursor()) {
+-        // The wrong cursor is on screen, fix it. This fixes an macOS bug that is only known to
+-        // occur in fullscreen windows on the built-in displays of newer MacBooks with camera
+-        // notches. When the mouse is moved near the top of such a window (within about 44 units)
+-        // and then moved back down, the cursor rects aren't respected.
+-        [_data.nswindow invalidateCursorRectsForView:contentView];
++    const NSPoint viewPoint = [contentView convertPoint:point fromView:nil];
++    if ([contentView mouse:viewPoint inRect:[contentView bounds]]) {
++        if ([NSCursor currentCursor] != Cocoa_GetDesiredCursor()) {
++            // The wrong cursor is on screen, fix it. This fixes an macOS bug that is only known to
++            // occur in fullscreen windows on the built-in displays of newer MacBooks with camera
++            // notches. When the mouse is moved near the top of such a window (within about 44 units)
++            // and then moved back down, the cursor rects aren't respected.
++            [_data.nswindow invalidateCursorRectsForView:contentView];
++        }
++        [self reassertCursor:theEvent atPoint:viewPoint inView:contentView];
+     }
+ 
+     if (window->flags & SDL_WINDOW_TRANSPARENT) {

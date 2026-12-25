@@ -38,6 +38,7 @@ The optional `scripts/native-rdp` launcher can be placed beside the extracted `F
 | `sdl/10-metal-staging-pool` | SDL's Metal renderer places the texture updates of a frame in one of at most two reused staging buffers. |
 | `sdl/20-mac-precise-scroll` | On macOS, converts AppKit precise scroll deltas into fractional RDP notches. Discrete mouse wheels retain upstream behavior. |
 | `sdl/30-mac-native-scroll` | Turns on the momentum of macOS, which SDL turns off by default, keeps a mostly straight gesture on its axis, and stops the momentum when Control, Option or Command is pressed. |
+| `sdl/40-mac-cursor` | Brings the remote cursor back after the Dock or another program replaced it with its own arrow. |
 
 Trackpad gestures keep the distance, acceleration and momentum macOS gives them. 80 local points make
 one RDP wheel notch, 100 pixels in a typical Chromium window, so that at 160% on a 2x display a page

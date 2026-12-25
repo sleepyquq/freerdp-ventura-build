@@ -29,6 +29,7 @@ jobs:
             flags=(-O2 -Wall -I "$name/include" -L "build-$name" -lSDL3 "-Wl,-rpath,$PWD/build-$name")
             clang tests/metal_upload.c "${flags[@]}" -o "upload-$name"
             clang -fobjc-arc tests/mac_scroll.m "${flags[@]}" -framework AppKit -o "scroll-$name"
+            clang -fobjc-arc -Wno-deprecated-declarations tests/mac_cursor.m "${flags[@]}" -framework AppKit -framework CoreGraphics -o "cursor-$name"
             clang -fobjc-arc tests/metal_memory.m "${flags[@]}" -framework Foundation -framework Metal -framework QuartzCore -o "memory-$name"
           done
       - name: Trackpad gestures
@@ -40,6 +41,11 @@ jobs:
           echo "== patched, momentum off"; SDL_MAC_SCROLL_MOMENTUM=0 ./scroll-patched report
           echo "== patched"; NATIVERDP_SCROLL_TRACE="$PWD/trace.txt" ./scroll-patched || [ $? = 77 ]
           head -4 trace.txt; tail -2 trace.txt
+      - name: Cursor after another program changed it
+        run: |
+          set -euo pipefail
+          echo "== plain"; ./cursor-plain report
+          for round in 1 2 3; do echo "== patched"; ./cursor-patched || [ $? = 77 ]; done
       - name: Contents and speed of texture updates
         run: |
           set -euo pipefail
