@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>org.localbuild.nativerdp</string>
+    <key>CFBundleName</key><string>NativeRDP</string>
+    <key>CFBundleDisplayName</key><string>NativeRDP</string>
+    <key>CFBundleExecutable</key><string>NativeRDP</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>1.2.0</string>
+    <key>CFBundleShortVersionString</key><string>1.2.0</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSCameraUsageDescription</key><string>Redirect camera to the remote desktop when enabled.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Redirect microphone to the remote desktop when enabled.</string>
+    <key>RDPRequireTailscale</key><true/>
+    <key>RDPProfiles</key><dict/>
+    <key>LSEnvironment</key><dict>
+        <key>SDL_VIDEO_MAC_FULLSCREEN_SPACES</key><string>0</string>
+        <key>SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS</key><string>0</string>
+    </dict>
+</dict></plist>

@@ -65,7 +65,7 @@ if [ -n "$prefix" ]; then
     flags+=("-Wl,-rpath,$prefix/lib")
     export DYLD_FALLBACK_LIBRARY_PATH="$prefix/lib"
 fi
-for name in exact sequence; do
+for name in exact sequence regions memory; do
     "${CC:-cc}" "$here/avc444_$name.c" "${flags[@]}" -o "$work/$name" || exit 1
 done
 
@@ -73,7 +73,9 @@ check "Frames handed to the UI, pictures decoded on their own thread" upstream '
 check "Upstream conversion tests" upstream TestPrimitivesYUV
 check "Upstream H.264 tests" h264
 check "Conversion compared with the generic C code" "$work/exact"
+check "Updates cut into pieces" "$work/regions"
 check "Decoded clip compared with the unpatched version" sequence
+check "Memory while decoding for a long time" "$work/memory" "$here/avc444_clip.bin"
 if [ "$(uname -s)" = Darwin ]; then
     check "The same clip with FREERDP_VT_NV12=1" sequence FREERDP_VT_NV12=1
 fi

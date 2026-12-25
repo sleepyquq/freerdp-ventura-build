@@ -1,5 +1,9 @@
 # FreeRDP for Intel macOS Ventura
 
+For the integrated client, launcher, profile import and AWDL service, see
+[one-step deployment](deploy/README.md). Prebuilt deployment archives are
+available on the repository's Releases page.
+
 This repository builds FreeRDP 3.35.0 using its upstream macOS bundler on GitHub Actions. The source commit is pinned in the workflow. The target is x86-64 and macOS 13.0. The build includes SDL3, Apple VideoToolbox H.264 and experimental RDP UDP multitransport. The build is a local, ad-hoc-signed command-line distribution.
 
 Run the workflow manually and download the artifact. The build checks architecture, deployment target, library dependencies and the compile-time configuration. A successful CI build does not establish that a particular Windows host accepts 160% DPI or that a particular session uses UDP or the hardware decoder.
@@ -38,3 +42,7 @@ FREERDP_PERF_STATS="$HOME/Library/Logs/freerdp-perf.txt" /Applications/NativeRDP
 ```
 
 Upstream: https://github.com/FreeRDP/FreeRDP
+
+## Optional AWDL session guard
+
+[Setup, checks and rollback](awdl/README.md) for the NativeRDP app bundle on Intel Ventura. This system-wide helper temporarily disables Apple Wireless Direct Link while the bundled FreeRDP client runs. AirDrop and other nearby-device features may be interrupted. The regular FreeRDP build does not install it.

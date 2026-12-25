@@ -52,6 +52,20 @@ plutil -insert NSMicrophoneUsageDescription -string "Redirect your microphone to
 codesign --force --sign - "$stage/FreeRDP.app"
 codesign --verify --strict "$stage/FreeRDP.app"
 
+# Checks for the Mac that will use this, against the libraries shipped here
+frameworks="$stage/FreeRDP.app/Contents/Frameworks"
+build="$upstream/build-macos/build/freerdp"
+mkdir "$stage/verify"
+for name in sequence regions memory; do
+    cc -O2 -arch x86_64 -mmacosx-version-min=13.0 -Wno-deprecated-declarations "tests/avc444_$name.c" \
+        -I"$upstream/include" -I"$upstream/winpr/include" -I"$build/include" -I"$build/winpr/include" \
+        "$(ls "$frameworks"/libfreerdp3*.dylib | head -1)" "$(ls "$frameworks"/libwinpr3*.dylib | head -1)" \
+        -Wl,-rpath,@loader_path/../FreeRDP.app/Contents/Frameworks -o "$stage/verify/avc444_$name"
+    codesign --force --sign - "$stage/verify/avc444_$name"
+done
+cp tests/avc444_clip.bin tests/avc444_expected.txt tests/verify-mac.sh "$stage/verify/"
+bash "$stage/verify/verify-mac.sh"
+
 "$client" /buildconfig > "$stage/buildconfig.txt" 2>&1
 grep -Ei 'WITH_RDPEUDP=(ON|TRUE|1)' "$stage/buildconfig.txt"
 grep -Ei 'WITH_APPLE_VIDEOTOOLBOX=(ON|TRUE|1)' "$stage/buildconfig.txt"
