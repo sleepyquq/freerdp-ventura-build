@@ -6,6 +6,10 @@ scripts/native-rdp text eol=lf
 awdl/*.plist text eol=lf
 awdl/*.c text eol=lf
 *.patch text eol=lf
+*.bin binary
+*.c text eol=lf
+*.txt text eol=lf
 scripts/rdp text eol=lf
 deploy/*.sh text eol=lf
 deploy/*.plist text eol=lf
+*.m text eol=lf

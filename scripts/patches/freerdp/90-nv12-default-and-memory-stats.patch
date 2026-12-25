@@ -1,0 +1,72 @@
+diff --git a/libfreerdp/codec/h264_videotoolbox.m b/libfreerdp/codec/h264_videotoolbox.m
+index 4315f69..0645a30 100644
+--- a/libfreerdp/codec/h264_videotoolbox.m
++++ b/libfreerdp/codec/h264_videotoolbox.m
+@@ -1222,10 +1222,10 @@ static BOOL videotoolbox_init(H264_CONTEXT *h264)
+ 		return FALSE;
+ 	sys->needsIdr = TRUE;
+ 	/* The hardware decoder writes NV12. Taking that as it is saves VideoToolbox a conversion of
+-	 * every picture to I420, but whether reading its memory directly is faster depends on the
+-	 * machine: an experiment to measure with FREERDP_PERF_STATS. */
++	 * every picture to I420, and the buffers for it. On a Core m3 a picture takes a quarter less
++	 * time. FREERDP_VT_NV12=0 asks for I420 again. */
+ 	const char *nv12 = getenv("FREERDP_VT_NV12");
+-	sys->nv12 = nv12 && (strcmp(nv12, "1") == 0);
++	sys->nv12 = !nv12 || (strcmp(nv12, "0") != 0);
+ 	h264->pSystemData = sys;
+ 	h264->hwAccel = FALSE;
+ 	/* The actual session is created lazily when the stream supplies SPS/PPS. */
+diff --git a/libfreerdp/utils/perf_stats.c b/libfreerdp/utils/perf_stats.c
+index f90e501..41a34dc 100644
+--- a/libfreerdp/utils/perf_stats.c
++++ b/libfreerdp/utils/perf_stats.c
+@@ -24,6 +24,10 @@
+ #if !defined(_WIN32)
+ #include <sys/resource.h>
+ #endif
++#if defined(__APPLE__)
++#include <mach/mach.h>
++#include <malloc/malloc.h>
++#endif
+ 
+ #include <winpr/assert.h>
+ #include <winpr/synch.h>
+@@ -210,6 +214,30 @@ static void perf_process(double* cpu, double* memory)
+ #endif
+ }
+ 
++/* Where the memory is. The resident size also counts pages that are shared, or free and only taken
++ * back when others need them, the footprint does not. What malloc holds beyond the memory in use is
++ * kept for later. The rest of the footprint belongs to frameworks: decoder, Metal, sound. */
++static void perf_print_memory(FILE* file)
++{
++#if defined(__APPLE__)
++	const double mib = 1048576.0;
++	task_vm_info_data_t info = { 0 };
++	mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
++	if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS)
++		return;
++	malloc_statistics_t heap = { 0 };
++	malloc_zone_statistics(nullptr, &heap);
++	(void)fprintf(file,
++	              "  memory_mib           resident=%.0f footprint=%.0f reusable=%.0f "
++	              "malloc_used=%.0f malloc_held=%.0f\n",
++	              (double)info.resident_size / mib, (double)info.phys_footprint / mib,
++	              (double)info.reusable / mib, (double)heap.size_in_use / mib,
++	              (double)heap.size_allocated / mib);
++#else
++	WINPR_UNUSED(file);
++#endif
++}
++
+ void freerdp_perf_report(BOOL last)
+ {
+ 	static UINT64 first = 0;
+@@ -239,6 +267,7 @@ void freerdp_perf_report(BOOL last)
+ 	const double seconds = (double)(now - previous) / 1e9;
+ 	(void)fprintf(file, "t=%.1f s=%.1f cpu=%.1f%% peak_mib=%.0f\n", (double)(now - first) / 1e9,
+ 	              seconds, 100.0 * (cpu - previousCpu) / seconds, memory);
++	perf_print_memory(file);
+ 	for (size_t x = 0; x < FREERDP_PERF_COUNT; x++)
+ 		perf_print(file, (FREERDP_PERF_ID)x);
+ 	(void)fclose(file);

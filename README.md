@@ -18,6 +18,51 @@ The executable name is recorded in the packaged README. Windows can quantize req
 
 The optional `scripts/native-rdp` launcher can be placed beside the extracted `FreeRDP.app`. Run `bash native-rdp --show` to verify the available display mode without changing it. Run `bash native-rdp HOST` to request 160% scaling, automatically switch to the native HiDPI display mode, and restore the previous mode when the client exits. Use `RDP_SCALE=150 bash native-rdp HOST` for a standard scale percentage.
 
+## Performance patches
+
+`scripts/apply-patches.sh` applies these to the pinned FreeRDP source, in order. They keep AVC444, the resolution and the scaling, and add no sound latency.
+
+| Patch | What it changes |
+|---|---|
+| `scripts/frame-snapshot.patch` | The UI only sees finished desktop updates. This is the baseline. |
+| `freerdp/10-perf-stats` | Optional timing summary, off by default. |
+| `freerdp/20-avc444-avx2` | AVX2 versions of the AVC444 merge and the YUV to RGB conversion. The SSE4.1 versions used slow non-temporal masked stores. The output is identical byte for byte. |
+| `freerdp/30-avc444-convert-once` | A frame with a luma and a chroma picture is converted to RGB once instead of twice. |
+| `freerdp/40-sdl-frame-exchange` | Two desktop copies, so the UI uploads and presents without blocking the decoder. Updates far apart are uploaded separately. A 1:1 window skips one full screen render pass. |
+| `freerdp/50-videotoolbox-nv12-option` | Can take the decoder's NV12 output without a conversion to I420. |
+| `freerdp/60-graphics-thread` | Pictures are decoded on their own thread. Before, sound packets waited behind them on the thread all dynamic channels share. An error there ends the session at once. |
+| `freerdp/70-avc444-regions` | A server describes an update by up to thousands of rectangles, for example under scrolling text. They are joined first, then merged and converted in one pass by a few threads. Narrow blocks no longer use the slow masked stores. |
+| `freerdp/80-decoder-pool-and-queue-stats` | Objects the decoder autoreleases are freed after each picture. The statistics show the graphics queue and the pieces of each update, the log shows I420 or NV12. |
+| `freerdp/90-nv12-default-and-memory-stats` | NV12 is the default, `FREERDP_VT_NV12=0` goes back to I420. The statistics show the footprint and what malloc uses and holds. |
+| `freerdp/95-mac-vertical-sync` | New frames wait for the display on macOS. Before, they could replace the old one halfway down the screen, and images looked stretched while scrolling. `SDL_RENDER_VSYNC=0` turns it off. |
+| `sdl/10-metal-staging-pool` | SDL's Metal renderer places the texture updates of a frame in one of at most two reused staging buffers. |
+| `sdl/20-mac-precise-scroll` | On macOS, converts AppKit precise scroll deltas into fractional RDP notches. Discrete mouse wheels retain upstream behavior. |
+| `sdl/30-mac-native-scroll` | Turns on the momentum of macOS, which SDL turns off by default, keeps a mostly straight gesture on its axis, and stops the momentum when Control, Option or Command is pressed. |
+| `sdl/40-mac-cursor` | Brings the remote cursor back after the Dock or another program replaced it with its own arrow. |
+
+Trackpad gestures keep the distance, acceleration and momentum macOS gives them. 80 local points make
+one RDP wheel notch, 100 pixels in a typical Chromium window, so that at 160% on a 2x display a page
+moves as far as in a local one. Set `NATIVERDP_SCROLL_POINTS_PER_NOTCH` to a number from 20 through 400
+before launch for another distance, larger values scroll less. `SDL_MAC_SCROLL_MOMENTUM=0` turns the
+momentum off again. Windows applications that only scroll by whole notches still move in steps.
+
+To see what a gesture consists of, set `NATIVERDP_SCROLL_TRACE` to the absolute path of a file. It gets the
+time, phase, distance and notches of the first 4000 scroll events, and nothing about the pointer,
+windows or keys.
+
+Always install a complete package. An installed client whose SDL library alone was replaced showed only
+the top left part of the desktop.
+
+Run the workflow with the variant `candidate` for all patches, or `baseline` for the snapshot with the timing summary only. The candidate build runs `tests/run.sh` first and publishes nothing if a test fails. The dependencies are kept between builds, so only the first build after a change to them takes about 20 minutes.
+
+`verify/verify-mac.sh` in the package checks the decoder and the conversion of the Mac it runs on, without a connection: every picture of a clip has to equal that of the unpatched version, with I420 and with NV12.
+
+To compare both on a Mac, set `FREERDP_PERF_STATS` to a file. Every 10 seconds the client appends counts and percentiles of the decoding, conversion, upload, present and sound times with the CPU usage of the process. It never writes addresses, accounts, pictures or sound. The launcher passes its environment on to the client:
+
+```sh
+FREERDP_PERF_STATS="$HOME/Library/Logs/freerdp-perf.txt" /Applications/NativeRDP.app/Contents/MacOS/NativeRDP
+```
+
 Upstream: https://github.com/FreeRDP/FreeRDP
 
 ## Optional AWDL session guard

@@ -1,0 +1,372 @@
+diff --git a/include/freerdp/utils/perf_stats.h b/include/freerdp/utils/perf_stats.h
+index 8160515..cd1e276 100644
+--- a/include/freerdp/utils/perf_stats.h
++++ b/include/freerdp/utils/perf_stats.h
+@@ -30,7 +30,7 @@ extern "C"
+ 	typedef enum
+ 	{
+ 		FREERDP_PERF_DECODE,           /**< H.264 decoder, per picture */
+-		FREERDP_PERF_CONVERT,          /**< AVC444 merge and RGB conversion, per frame */
++		FREERDP_PERF_CONVERT,          /**< AVC444 merge and RGB conversion, per picture */
+ 		FREERDP_PERF_FRAME_INTERVAL,   /**< between finished session updates */
+ 		FREERDP_PERF_COMMIT_WAIT,      /**< session waits for the UI's lock */
+ 		FREERDP_PERF_COMMIT_COPY,      /**< copy of the finished update */
+diff --git a/libfreerdp/codec/CMakeLists.txt b/libfreerdp/codec/CMakeLists.txt
+index f3b10eb..513c431 100644
+--- a/libfreerdp/codec/CMakeLists.txt
++++ b/libfreerdp/codec/CMakeLists.txt
+@@ -49,6 +49,7 @@ set(CODEC_SRCS
+     jpeg.c
+     h264.c
+     yuv.c
++    yuv_internal.h
+     video.c
+ )
+ 
+diff --git a/libfreerdp/codec/h264.c b/libfreerdp/codec/h264.c
+index 937d4b3..2875452 100644
+--- a/libfreerdp/codec/h264.c
++++ b/libfreerdp/codec/h264.c
+@@ -35,6 +35,7 @@
+ #include <freerdp/utils/perf_stats.h>
+ 
+ #include "h264.h"
++#include "yuv_internal.h"
+ 
+ #define TAG FREERDP_TAG("codec")
+ 
+@@ -1333,52 +1334,143 @@ fail:
+ 	return FALSE;
+ }
+ 
++/* Decode a picture of an AVC444 frame and merge it into the 4:4:4 planes.
++ * Returns 1 for a picture, 0 for none (parameter sets only) and a negative value for a failure.
++ * start is when the picture was decoded, for the statistics */
++WINPR_ATTR_NODISCARD
++static int avc444_decode_picture(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize,
++                                 UINT32 nDstHeight, const RECTANGLE_16* rects, UINT32 nrRects,
++                                 avc444_frame_type type, UINT64* start)
++{
++	const int status = log_decompress(h264, pSrcData, SrcSize, rects, nrRects);
++	if (status <= 0)
++		return status;
++	*start = freerdp_perf_now();
++
++	if (!avc444_ensure_buffer(h264, nDstHeight))
++		return -1;
++
++	const BYTE* pYUVData[3] = { h264->pYUVData[0], h264->pYUVData[1], h264->pYUVData[2] };
++	if (!yuv444_context_combine(h264->yuv, (BYTE)type, pYUVData, h264->iStride, h264->nv12,
++	                            h264->pYUV444Data, h264->iYUV444Stride, rects, nrRects))
++		return -1;
++	return 1;
++}
++
++WINPR_ATTR_NODISCARD
++static BOOL avc444_to_rgb(H264_CONTEXT* h264, UINT32 height, BYTE* pDstData, UINT32 DstFormat,
++                          UINT32 nDstStep, const RECTANGLE_16* rects, UINT32 nrRects)
++{
++	const BYTE* planes[3] = { h264->pYUV444Data[0], h264->pYUV444Data[1], h264->pYUV444Data[2] };
++	return yuv444_context_to_rgb(h264->yuv, planes, h264->iYUV444Stride, height, DstFormat,
++	                             pDstData, nDstStep, rects, nrRects);
++}
++
+ WINPR_ATTR_NODISCARD
+ static BOOL avc444_process_rects(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize,
+                                  BYTE* pDstData, UINT32 DstFormat, UINT32 nDstStep,
+-                                 WINPR_ATTR_UNUSED UINT32 nDstWidth, UINT32 nDstHeight,
+-                                 const RECTANGLE_16* rects, UINT32 nrRects, avc444_frame_type type,
+-                                 BOOL* picture)
++                                 UINT32 nDstHeight, const RECTANGLE_16* rects, UINT32 nrRects,
++                                 avc444_frame_type type, BOOL* picture)
+ {
+ 	UINT64 start = 0;
+-	const BYTE* pYUVData[3] = WINPR_C_ARRAY_INIT;
+-	BYTE* pYUVDstData[3] = WINPR_C_ARRAY_INIT;
+-	UINT32* piDstStride = h264->iYUV444Stride;
+-	BYTE** ppYUVDstData = h264->pYUV444Data;
+-	const UINT32* piStride = h264->iStride;
++	const int status =
++	    avc444_decode_picture(h264, pSrcData, SrcSize, nDstHeight, rects, nrRects, type, &start);
++	if (status <= 0)
++		return status == 0;
+ 
+-	const int status = log_decompress(h264, pSrcData, SrcSize, rects, nrRects);
+-	if (status < 0)
++	if (!avc444_to_rgb(h264, h264->YUVHeight, pDstData, DstFormat, nDstStep, rects, nrRects))
+ 		return FALSE;
+-	if (status == 0)
++	freerdp_perf_since(FREERDP_PERF_CONVERT, start);
++
++	*picture = TRUE;
++	return TRUE;
++}
++
++/* The pairs of rectangles worth comparing to save a conversion */
++#define AVC444_MAX_COVER_CHECKS 4096ull
++
++/* TRUE if converting the aux rectangles rewrites every pixel of the luma rectangles */
++WINPR_ATTR_NODISCARD
++static BOOL avc444_aux_covers_luma(const RECTANGLE_16* luma, UINT32 nrLuma, const RECTANGLE_16* aux,
++                                   UINT32 nrAux)
++{
++	if (nrLuma == 0)
+ 		return TRUE;
++	if (nrAux == 0)
++		return FALSE;
++	if ((nrLuma == nrAux) && (memcmp(luma, aux, nrLuma * sizeof(*luma)) == 0))
++		return TRUE;
++	if (1ull * nrLuma * nrAux > AVC444_MAX_COVER_CHECKS)
++		return FALSE;
+ 
+-	start = freerdp_perf_now();
+-	pYUVData[0] = h264->pYUVData[0];
+-	pYUVData[1] = h264->pYUVData[1];
+-	pYUVData[2] = h264->pYUVData[2];
+-	if (!avc444_ensure_buffer(h264, nDstHeight))
++	/* The conversion skips a rectangle that intersects a later one: do not count on any then */
++	for (UINT32 x = 0; x < nrAux; x++)
++	{
++		for (UINT32 y = x + 1; y < nrAux; y++)
++		{
++			if (rectangles_intersects(&aux[x], &aux[y]))
++				return FALSE;
++		}
++	}
++
++	for (UINT32 x = 0; x < nrLuma; x++)
++	{
++		const RECTANGLE_16* l = &luma[x];
++		BOOL covered = FALSE;
++		for (UINT32 y = 0; (y < nrAux) && !covered; y++)
++		{
++			const RECTANGLE_16* a = &aux[y];
++			covered = (a->left <= l->left) && (a->top <= l->top) && (a->right >= l->right) &&
++			          (a->bottom >= l->bottom);
++		}
++		if (!covered)
++			return FALSE;
++	}
++	return TRUE;
++}
++
++/* A frame with both pictures: the auxiliary one completes the chroma of the first one, so pixels
++ * it covers are converted to RGB once, with their final chroma, and not twice. */
++WINPR_ATTR_NODISCARD
++static BOOL avc444_process_both(H264_CONTEXT* h264, const RECTANGLE_16* rects, UINT32 nrRects,
++                                const BYTE* pSrcData, UINT32 SrcSize, const RECTANGLE_16* auxRects,
++                                UINT32 nrAuxRects, const BYTE* pAuxSrcData, UINT32 AuxSrcSize,
++                                BYTE* pDstData, UINT32 DstFormat, UINT32 nDstStep,
++                                UINT32 nDstHeight, avc444_frame_type chroma, BOOL* picture)
++{
++	UINT64 start = 0;
++	const int luma = avc444_decode_picture(h264, pSrcData, SrcSize, nDstHeight, rects, nrRects,
++	                                       AVC444_LUMA, &start);
++	if (luma < 0)
+ 		return FALSE;
+ 
+-	pYUVDstData[0] = ppYUVDstData[0];
+-	pYUVDstData[1] = ppYUVDstData[1];
+-	pYUVDstData[2] = ppYUVDstData[2];
+-	if (h264->nv12)
++	const UINT32 height = h264->YUVHeight;
++	BOOL pending = luma > 0;
++	if (pending && !avc444_aux_covers_luma(rects, nrRects, auxRects, nrAuxRects))
+ 	{
+-		const BYTE* pNV12[2] = { pYUVData[0], pYUVData[1] };
+-		const UINT32 nv12Stride[2] = { piStride[0], piStride[1] };
+-		if (!yuv444_context_decode_nv12(h264->yuv, (BYTE)type, pNV12, nv12Stride, h264->YUVHeight,
+-		                                pYUVDstData, piDstStride, DstFormat, pDstData, nDstStep,
+-		                                rects, nrRects))
++		if (!avc444_to_rgb(h264, height, pDstData, DstFormat, nDstStep, rects, nrRects))
+ 			return FALSE;
++		pending = FALSE;
+ 	}
+-	else if (!yuv444_context_decode(h264->yuv, (BYTE)type, pYUVData, piStride, h264->YUVHeight,
+-	                                pYUVDstData, piDstStride, DstFormat, pDstData, nDstStep, rects,
+-	                                nrRects))
++	if (luma > 0)
++		freerdp_perf_since(FREERDP_PERF_CONVERT, start);
++
++	const int aux = avc444_decode_picture(h264, pAuxSrcData, AuxSrcSize, nDstHeight, auxRects,
++	                                      nrAuxRects, chroma, &start);
++	/* nothing completes the first picture: show it as it is */
++	if ((aux <= 0) && pending &&
++	    !avc444_to_rgb(h264, height, pDstData, DstFormat, nDstStep, rects, nrRects))
++		return FALSE;
++	if (aux < 0)
+ 		return FALSE;
++	if ((aux > 0) && !avc444_to_rgb(h264, h264->YUVHeight, pDstData, DstFormat, nDstStep, auxRects,
++	                                nrAuxRects))
++		return FALSE;
++	if (aux > 0)
++		freerdp_perf_since(FREERDP_PERF_CONVERT, start);
+ 
+-	freerdp_perf_since(FREERDP_PERF_CONVERT, start);
+-	*picture = TRUE;
++	if ((luma > 0) || (aux > 0))
++		*picture = TRUE;
+ 	return TRUE;
+ }
+ 
+@@ -1430,22 +1522,17 @@ INT32 avc444_decompress(H264_CONTEXT* h264, BYTE op, const RECTANGLE_16* regionR
+ 	{
+ 		case 0: /* YUV420 in stream 1
+ 		         * Chroma420 in stream 2 */
+-			if (!avc444_process_rects(h264, pSrcData, SrcSize, pDstData, DstFormat, nDstStep,
+-			                          nDstWidth, nDstHeight, regionRects, numRegionRects,
+-			                          AVC444_LUMA, &picture))
+-				status = -1;
+-			else if (!avc444_process_rects(h264, pAuxSrcData, AuxSrcSize, pDstData, DstFormat,
+-			                               nDstStep, nDstWidth, nDstHeight, auxRegionRects,
+-			                               numAuxRegionRect, chroma, &picture))
+-				status = -1;
+-			else
+-				status = 0;
+-
++			status = avc444_process_both(h264, regionRects, numRegionRects, pSrcData, SrcSize,
++			                             auxRegionRects, numAuxRegionRect, pAuxSrcData, AuxSrcSize,
++			                             pDstData, DstFormat, nDstStep, nDstHeight, chroma,
++			                             &picture)
++			             ? 0
++			             : -1;
+ 			break;
+ 
+ 		case 2: /* Chroma420 in stream 1 */
+ 			if (!avc444_process_rects(h264, pSrcData, SrcSize, pDstData, DstFormat, nDstStep,
+-			                          nDstWidth, nDstHeight, regionRects, numRegionRects, chroma,
++			                          nDstHeight, regionRects, numRegionRects, chroma,
+ 			                          &picture))
+ 				status = -1;
+ 			else
+@@ -1455,7 +1542,7 @@ INT32 avc444_decompress(H264_CONTEXT* h264, BYTE op, const RECTANGLE_16* regionR
+ 
+ 		case 1: /* YUV420 in stream 1 */
+ 			if (!avc444_process_rects(h264, pSrcData, SrcSize, pDstData, DstFormat, nDstStep,
+-			                          nDstWidth, nDstHeight, regionRects, numRegionRects,
++			                          nDstHeight, regionRects, numRegionRects,
+ 			                          AVC444_LUMA, &picture))
+ 				status = -1;
+ 			else
+diff --git a/libfreerdp/codec/yuv.c b/libfreerdp/codec/yuv.c
+index e664f5c..31c0b56 100644
+--- a/libfreerdp/codec/yuv.c
++++ b/libfreerdp/codec/yuv.c
+@@ -9,6 +9,8 @@
+ #include <freerdp/log.h>
+ #include <freerdp/codec/yuv.h>
+ 
++#include "yuv_internal.h"
++
+ #define TAG FREERDP_TAG("codec")
+ 
+ #if !defined(YUV_TILE_SIZE)
+@@ -802,6 +804,33 @@ fail:
+ 	return rc;
+ }
+ 
++BOOL yuv444_context_combine(YUV_CONTEXT* WINPR_RESTRICT context, BYTE type,
++                            const BYTE* WINPR_RESTRICT pYUVData[3], const UINT32 iStride[3],
++                            BOOL nv12, BYTE* WINPR_RESTRICT pYUVDstData[3],
++                            const UINT32 iDstStride[3],
++                            const RECTANGLE_16* WINPR_RESTRICT regionRects, UINT32 numRegionRects)
++{
++	WINPR_ASSERT(context);
++
++	if (context->encoder)
++	{
++		WLog_ERR(TAG, "YUV context set up for encoding, can not decode with it, aborting");
++		return FALSE;
++	}
++	return pool_decode_rect(context, type, pYUVData, iStride, pYUVDstData, iDstStride, regionRects,
++	                        numRegionRects, nv12);
++}
++
++BOOL yuv444_context_to_rgb(YUV_CONTEXT* WINPR_RESTRICT context,
++                           const BYTE* WINPR_RESTRICT pYUVData[3], const UINT32 iStride[3],
++                           UINT32 srcYuvHeight, DWORD DstFormat, BYTE* WINPR_RESTRICT dest,
++                           UINT32 nDstStep, const RECTANGLE_16* WINPR_RESTRICT regionRects,
++                           UINT32 numRegionRects)
++{
++	return pool_decode(context, yuv444_process_work_callback, pYUVData, iStride, srcYuvHeight,
++	                   DstFormat, dest, nDstStep, regionRects, numRegionRects);
++}
++
+ WINPR_ATTR_NODISCARD
+ static BOOL yuv444_decode(YUV_CONTEXT* WINPR_RESTRICT context, BYTE type,
+                           const BYTE* WINPR_RESTRICT pYUVData[3], const UINT32 iStride[3],
+@@ -818,19 +847,13 @@ static BOOL yuv444_decode(YUV_CONTEXT* WINPR_RESTRICT context, BYTE type,
+ 	WINPR_ASSERT(dest);
+ 	WINPR_ASSERT(regionRects || (numRegionRects == 0));
+ 
+-	if (context->encoder)
+-	{
+-		WLog_ERR(TAG, "YUV context set up for encoding, can not decode with it, aborting");
+-		return FALSE;
+-	}
+-	if (!pool_decode_rect(context, type, pYUVData, iStride, pYUVDstData, iDstStride, regionRects,
+-	                      numRegionRects, nv12))
++	if (!yuv444_context_combine(context, type, pYUVData, iStride, nv12, pYUVDstData, iDstStride,
++	                            regionRects, numRegionRects))
+ 		return FALSE;
+ 
+ 	const BYTE* pYUVCDstData[3] = { pYUVDstData[0], pYUVDstData[1], pYUVDstData[2] };
+-
+-	return pool_decode(context, yuv444_process_work_callback, pYUVCDstData, iDstStride,
+-	                   srcYuvHeight, DstFormat, dest, nDstStep, regionRects, numRegionRects);
++	return yuv444_context_to_rgb(context, pYUVCDstData, iDstStride, srcYuvHeight, DstFormat, dest,
++	                             nDstStep, regionRects, numRegionRects);
+ }
+ 
+ BOOL yuv444_context_decode(YUV_CONTEXT* WINPR_RESTRICT context, BYTE type,
+diff --git a/libfreerdp/codec/yuv_internal.h b/libfreerdp/codec/yuv_internal.h
+new file mode 100644
+index 0000000..d9b88da
+--- /dev/null
++++ b/libfreerdp/codec/yuv_internal.h
+@@ -0,0 +1,45 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * AVC444 decoding steps, for use inside the library
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef FREERDP_LIB_CODEC_YUV_INTERNAL_H
++#define FREERDP_LIB_CODEC_YUV_INTERNAL_H
++
++#include <freerdp/api.h>
++#include <freerdp/codec/yuv.h>
++
++/** @brief The first half of yuv444_context_decode: merge a decoded picture into the 4:4:4 planes.
++ *  With nv12 set, pYUVData[1] holds U/V pairs and pYUVData[2] is not used. */
++WINPR_ATTR_NODISCARD
++FREERDP_LOCAL BOOL yuv444_context_combine(YUV_CONTEXT* WINPR_RESTRICT context, BYTE type,
++                                          const BYTE* WINPR_RESTRICT pYUVData[3],
++                                          const UINT32 iStride[3], BOOL nv12,
++                                          BYTE* WINPR_RESTRICT pYUVDstData[3],
++                                          const UINT32 iDstStride[3],
++                                          const RECTANGLE_16* WINPR_RESTRICT regionRects,
++                                          UINT32 numRegionRects);
++
++/** @brief The second half of yuv444_context_decode: convert the 4:4:4 planes to RGB. */
++WINPR_ATTR_NODISCARD
++FREERDP_LOCAL BOOL yuv444_context_to_rgb(YUV_CONTEXT* WINPR_RESTRICT context,
++                                         const BYTE* WINPR_RESTRICT pYUVData[3],
++                                         const UINT32 iStride[3], UINT32 srcYuvHeight,
++                                         DWORD DstFormat, BYTE* WINPR_RESTRICT dest,
++                                         UINT32 nDstStep,
++                                         const RECTANGLE_16* WINPR_RESTRICT regionRects,
++                                         UINT32 numRegionRects);
++
++#endif /* FREERDP_LIB_CODEC_YUV_INTERNAL_H */

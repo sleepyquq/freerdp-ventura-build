@@ -1,0 +1,59 @@
+name: Verify patches
+on:
+  push:
+    branches: ['claude/**']
+    paths: ['scripts/**', 'tests/**', '.github/workflows/verify.yml']
+  pull_request:
+    paths: ['scripts/**', 'tests/**', '.github/workflows/verify.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  metal:
+    name: SDL Metal uploads
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build SDL without and with the patches
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 -b release-3.2.28 https://github.com/libsdl-org/SDL.git plain
+          cp -R plain patched
+          for patch in scripts/patches/sdl/*.patch; do git -C patched apply "$PWD/$patch"; done
+          for name in plain patched; do
+            cmake -GNinja -S "$name" -B "build-$name" -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_CAMERA=OFF -DSDL_JOYSTICK=OFF -DSDL_HAPTIC=OFF -DSDL_HIDAPI=OFF > /dev/null
+            cmake --build "build-$name" > "build-$name.log" 2>&1 || { tail -40 "build-$name.log"; exit 1; }
+            flags=(-O2 -Wall -I "$name/include" -L "build-$name" -lSDL3 "-Wl,-rpath,$PWD/build-$name")
+            clang tests/metal_upload.c "${flags[@]}" -o "upload-$name"
+            clang -fobjc-arc tests/mac_scroll.m "${flags[@]}" -framework AppKit -o "scroll-$name"
+            clang -fobjc-arc -Wno-deprecated-declarations tests/mac_cursor.m "${flags[@]}" -framework AppKit -framework CoreGraphics -o "cursor-$name"
+            clang -fobjc-arc tests/metal_memory.m "${flags[@]}" -framework Foundation -framework Metal -framework QuartzCore -o "memory-$name"
+          done
+      - name: Trackpad gestures
+        run: |
+          set -euo pipefail
+          clang -std=c11 -O2 -Wall -Wextra -Werror -I patched/src/video/cocoa tests/trackpad_scroll.c -o trackpad-scroll
+          ./trackpad-scroll
+          echo "== plain"; ./scroll-plain report
+          echo "== patched, momentum off"; SDL_MAC_SCROLL_MOMENTUM=0 ./scroll-patched report
+          echo "== patched"; NATIVERDP_SCROLL_TRACE="$PWD/trace.txt" ./scroll-patched || [ $? = 77 ]
+          head -4 trace.txt; tail -2 trace.txt
+      - name: Cursor after another program changed it
+        run: |
+          set -euo pipefail
+          echo "== plain"; ./cursor-plain report
+          for round in 1 2 3; do echo "== patched"; ./cursor-patched || [ $? = 77 ]; done
+      - name: Contents and speed of texture updates
+        run: |
+          set -euo pipefail
+          for round in 1 2 3; do
+            for name in plain patched; do echo "$name"; ./"upload-$name"; done
+          done
+      - name: Memory of texture updates
+        run: |
+          set -euo pipefail
+          echo "== plain"; ./memory-plain report
+          echo "== patched"; ./memory-patched

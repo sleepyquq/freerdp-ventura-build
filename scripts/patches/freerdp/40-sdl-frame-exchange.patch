@@ -1,0 +1,1026 @@
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index 7ca0d60..f10bea7 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -57,6 +57,7 @@ set(SRCS
+     sdl_web_clip_offers.hpp
+     sdl_context.hpp
+     sdl_context.cpp
++    sdl_frame_exchange.hpp
+     sdl_render_service.cpp
+     sdl_render_service.hpp
+     sdl_rail.hpp
+@@ -213,6 +214,16 @@ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
+   add_test(NAME TestSDLBitmapRenderer COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLBitmapRenderer)
+   set_property(TARGET TestSDLBitmapRenderer PROPERTY FOLDER "FreeRDP/Client/Test")
+ 
++  set(FRAME_TEST_SRCS ${SRCS})
++  list(REMOVE_ITEM FRAME_TEST_SRCS sdl_freerdp.cpp)
++  add_executable(TestSDLFrameExchange test/TestSDLFrameExchange.cpp ${FRAME_TEST_SRCS})
++  target_link_libraries(TestSDLFrameExchange PRIVATE ${LIBS})
++  target_include_directories(TestSDLFrameExchange PRIVATE $<TARGET_PROPERTY:${MODULE_NAME},INCLUDE_DIRECTORIES>)
++  target_compile_definitions(TestSDLFrameExchange PRIVATE $<TARGET_PROPERTY:${MODULE_NAME},COMPILE_DEFINITIONS>)
++  target_link_options(TestSDLFrameExchange PRIVATE $<TARGET_PROPERTY:${MODULE_NAME},LINK_OPTIONS>)
++  set_target_properties(TestSDLFrameExchange PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
++  add_test(NAME TestSDLFrameExchange COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLFrameExchange)
++
+   add_executable(TestSDLDisplayOffsets test/TestSDLDisplayOffsets.cpp)
+   target_link_libraries(TestSDLDisplayOffsets PRIVATE freerdp SDL3::Headers)
+   set_target_properties(TestSDLDisplayOffsets PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index a383550..0f181cc 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -182,8 +182,7 @@ void SdlContext::cleanup()
+ 	std::unique_lock lock(_critical);
+ 	_windows.clear();
+ 	_dialog.destroy();
+-	_pendingDamage.reset();
+-	_committed.reset();
++	_frames.clear();
+ 	_primary.reset();
+ }
+ 
+@@ -467,8 +466,7 @@ bool SdlContext::createPrimary()
+ 	auto gdi = context()->gdi;
+ 	WINPR_ASSERT(gdi);
+ 
+-	_pendingDamage.reset();
+-	_committed.reset();
++	_frames.clear();
+ 	_primary = SDLSurfacePtr(
+ 	    SDL_CreateSurfaceFrom(static_cast<int>(gdi->width), static_cast<int>(gdi->height),
+ 	                          pixelFormat(), gdi->primary_buffer, static_cast<int>(gdi->stride)),
+@@ -481,12 +479,11 @@ bool SdlContext::createPrimary()
+ 	SDL_FillSurfaceRect(_primary.get(), &surfaceRect,
+ 	                    SDL_MapSurfaceRGBA(_primary.get(), 0, 0, 0, 0xff));
+ 
+-	// RAIL and multi-monitor sessions keep their own damage semantics.
++	/* RAIL and multi-monitor sessions keep their own damage semantics */
+ 	if (!freerdp_settings_get_bool(context()->settings, FreeRDP_RemoteApplicationMode) &&
+ 	    !freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon))
+ 	{
+-		_committed.reset(SDL_DuplicateSurface(_primary.get()));
+-		if (!_committed)
++		if (!_frames.reset(_primary.get()))
+ 			return false;
+ 		SDL_Log("Desktop frame snapshot enabled (%d x %d)", gdi->width, gdi->height);
+ 	}
+@@ -784,40 +781,23 @@ BOOL SdlContext::endPaint(rdpContext* context)
+ 		rects.push_back({ rgn.x, rgn.y, rgn.w, rgn.h });
+ 	}
+ 
+-	// EndPaint is still inside the FreeRDP update lock. Copy only finished
+-	// pixels. One pending notification covers all updates until the UI draws.
++	/* Still inside the FreeRDP update lock: copy finished pixels only. One pending notification
++	 * covers all updates until the UI draws. */
++	bool notify = true;
+ 	freerdp_perf_interval(FREERDP_PERF_FRAME_INTERVAL);
+ 	const auto waitStart = freerdp_perf_now();
+ 	{
+ 		std::unique_lock guard(sdl->_critical);
+ 		freerdp_perf_since(FREERDP_PERF_COMMIT_WAIT, waitStart);
+-		if (sdl->_committed)
+-		{
+-			const auto copyStart = freerdp_perf_now();
+-			auto src = sdl->_primary.get();
+-			auto dst = sdl->_committed.get();
+-			const SDL_Rect bounds{ 0, 0, dst->w, dst->h };
+-			const bool notified = sdl->_pendingDamage.has_value();
+-			for (const auto& rect : rects)
+-			{
+-				SDL_Rect area{};
+-				if (!SDL_GetRectIntersection(&rect, &bounds, &area))
+-					continue;
+-				if (!SDL_BlitSurface(src, &area, dst, &area))
+-					return FALSE;
+-				SDL_Rect merged = area;
+-				if (sdl->_pendingDamage &&
+-				    !SDL_GetRectUnion(&*sdl->_pendingDamage, &area, &merged))
+-					return FALSE;
+-				sdl->_pendingDamage = merged;
+-			}
+-			freerdp_perf_since(FREERDP_PERF_COMMIT_COPY, copyStart);
+-			if (notified || !sdl->_pendingDamage)
+-				return TRUE;
+-		}
+-		else
++		const auto copyStart = freerdp_perf_now();
++		if (!sdl->_frames.active())
+ 			sdl->push(std::move(rects));
++		else if (!sdl->_frames.commit(sdl->_primary.get(), rects, notify))
++			return FALSE;
++		freerdp_perf_since(FREERDP_PERF_COMMIT_COPY, copyStart);
+ 	}
++	if (!notify)
++		return TRUE;
+ 	return sdl_push_user_event(SDL_EVENT_USER_UPDATE, static_cast<void*>(sdl));
+ }
+ 
+@@ -1087,26 +1067,22 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
+ 	if (!isConnected())
+ 		return true;
+ 
++	{
++		std::unique_lock guard(_critical);
++		if (_frames.active())
++		{
++			guard.unlock();
++			return drawLatestFrame(window, rects.empty());
++		}
++	}
++
+ 	auto gdi = context()->gdi;
+ 	WINPR_ASSERT(gdi);
+ 
+ 	auto size = window.rect();
+ 
+-	const auto waitStart = freerdp_perf_now();
+ 	std::unique_lock lock(_critical);
+-	freerdp_perf_since(FREERDP_PERF_UI_WAIT, waitStart);
+-	auto surface = _committed ? _committed.get() : _primary.get();
+-	// Resolve the damage and the pixels in the same critical section.
+-	// A resize or exposure requests a complete redraw (empty rects).
+-	std::vector<SDL_Rect> batch;
+-	if (_committed && !rects.empty())
+-	{
+-		if (!_pendingDamage)
+-			return true;
+-		batch.push_back(*_pendingDamage);
+-	}
+-	const auto& damage = _committed ? batch : rects;
+-	_pendingDamage.reset();
++	auto surface = _primary.get();
+ 
+ 	if (useLocalScale())
+ 	{
+@@ -1123,7 +1099,7 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
+ 
+ 		_localScale = { static_cast<float>(size.w) / static_cast<float>(gdi->width),
+ 			            static_cast<float>(size.h) / static_cast<float>(gdi->height) };
+-		if (!window.drawScaledRects(surface, _localScale, damage))
++		if (!window.drawScaledRects(surface, _localScale, rects))
+ 			return false;
+ 	}
+ 	else
+@@ -1131,7 +1107,7 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
+ 		SDL_Point offset{ 0, 0 };
+ 		if (freerdp_settings_get_bool(context()->settings, FreeRDP_UseMultimon))
+ 			offset = { window.offsetX(), window.offsetY() };
+-		if (!window.drawRects(surface, offset, damage))
++		if (!window.drawRects(surface, offset, rects))
+ 			return false;
+ 	}
+ 
+@@ -1139,6 +1115,41 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
+ 	return true;
+ }
+ 
++/* Draw the newest finished frame: what changed since the last one, or everything after a resize or
++ * when the window shows for the first time. Uploading and presenting can wait for the GPU, so the
++ * lock, which the session needs to finish its next frame, is only held to take the frame. */
++bool SdlContext::drawLatestFrame(SdlWindow& window, bool everything)
++{
++	if (!isConnected())
++		return true;
++
++	SdlFrameExchange::Frame frame;
++	const auto waitStart = freerdp_perf_now();
++	{
++		std::unique_lock lock(_critical);
++		freerdp_perf_since(FREERDP_PERF_UI_WAIT, waitStart);
++		frame = _frames.take();
++	}
++	if (!frame.surface || (!everything && frame.damage.empty()))
++		return true;
++
++	SDL_FPoint scale{ 1.0f, 1.0f };
++	if (useLocalScale())
++	{
++		const auto size = window.rect();
++		window.setOffsetX(SDL_max(0, (size.w - frame.surface->w) / 2));
++		window.setOffsetY(SDL_max(0, (size.h - frame.surface->h) / 2));
++		_localScale = { static_cast<float>(size.w) / static_cast<float>(frame.surface->w),
++			            static_cast<float>(size.h) / static_cast<float>(frame.surface->h) };
++		scale = _localScale;
++	}
++	if (!window.drawFrame(frame.surface.get(), scale, everything, frame.damage))
++		return false;
++
++	window.updateSurface((&window == overlayWindow()) ? &_overlay : nullptr);
++	return true;
++}
++
+ SdlWindow* SdlContext::overlayWindow()
+ {
+ 	/* RemoteApp windows are the server's, so v1 has no overlay there */
+@@ -2131,21 +2142,29 @@ bool SdlContext::drawToWindows(const std::vector<SDL_Rect>& rects)
+ 		}
+ 	}
+ 
+-	if (rects.empty() && !firstShow)
+ 	{
+ 		std::unique_lock guard(_critical);
+-		if (!_pendingDamage)
++		if (_frames.active())
++		{
++			/* before taking the frame: an update after this has to tell again */
++			_frames.acknowledge();
++			guard.unlock();
++			for (auto& window : _windows)
++			{
++				if (!drawLatestFrame(window.second, firstShow))
++					return false;
++			}
+ 			return true;
++		}
+ 	}
+ 
++	if (rects.empty() && !firstShow)
++		return true;
++
+ 	std::vector<SDL_Rect> drawRects = rects;
+ 	{
+ 		std::unique_lock lock(_critical);
+-		if (_committed && firstShow)
+-			drawRects.clear();
+-		else if (_committed && _pendingDamage)
+-			drawRects = { *_pendingDamage };
+-		else if ((drawRects.empty() || firstShow) && _primary)
++		if ((drawRects.empty() || firstShow) && _primary)
+ 			drawRects = { { 0, 0, _primary->w, _primary->h } };
+ 	}
+ 
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index 5094d68..8728b06 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -37,6 +37,7 @@
+ #include <sdl_common_utils.hpp>
+ 
+ #include "sdl_input_mapping.hpp"
++#include "sdl_frame_exchange.hpp"
+ #include "sdl_window.hpp"
+ #include "sdl_disp.hpp"
+ #include "sdl_clip.hpp"
+@@ -150,6 +151,7 @@ class SdlContext
+ 
+ 	[[nodiscard]] bool drawToWindows(const std::vector<SDL_Rect>& rects = {});
+ 	[[nodiscard]] bool drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& rects = {});
++	[[nodiscard]] bool drawLatestFrame(SdlWindow& window, bool everything);
+ 	[[nodiscard]] bool minimizeAllWindows();
+ 	[[nodiscard]] int exitCode() const;
+ 	[[nodiscard]] SDL_PixelFormat pixelFormat() const;
+@@ -305,9 +307,8 @@ class SdlContext
+ 	using SDLSurfacePtr = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
+ 
+ 	SDLSurfacePtr _primary;
+-	// Desktop only: never hand the UI a live decoder buffer.
+-	SDLSurfacePtr _committed{ nullptr, SDL_DestroySurface };
+-	std::optional<SDL_Rect> _pendingDamage;
++	/* Desktop only, under _critical: never hand the UI a live decoder buffer */
++	SdlFrameExchange _frames;
+ 	SDL_FPoint _localScale{ 1.0f, 1.0f };
+ 
+ 	sdlDispContext _disp;
+diff --git a/client/SDL/SDL3/sdl_frame_exchange.hpp b/client/SDL/SDL3/sdl_frame_exchange.hpp
+new file mode 100644
+index 0000000..7832df2
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_frame_exchange.hpp
+@@ -0,0 +1,224 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * SDL Client: hand finished desktop frames from the session to the UI thread
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <utility>
++#include <vector>
++
++#include <SDL3/SDL.h>
++
++/** @brief A small set of rectangles that covers every rectangle added to it.
++ *
++ *  Each rectangle costs the renderer a staging texture and a command buffer, each pixel a copy:
++ *  neighbours are joined when the pixels added are cheaper than another rectangle, and updates far
++ *  apart stay apart instead of growing into most of the screen. */
++class SdlDamage
++{
++  public:
++	static constexpr size_t MaxRects = 8;
++	static constexpr int64_t JoinPixels = 64 * 1024;
++
++	void add(SDL_Rect rect)
++	{
++		if ((rect.w <= 0) || (rect.h <= 0))
++			return;
++		for (size_t x = 0; x < _rects.size();)
++		{
++			const SDL_Rect joined = join(_rects[x], rect);
++			if (area(joined) > area(_rects[x]) + area(rect) + JoinPixels)
++			{
++				x++;
++				continue;
++			}
++			/* the larger rectangle may now reach others */
++			rect = joined;
++			_rects.erase(_rects.begin() + static_cast<std::ptrdiff_t>(x));
++			x = 0;
++		}
++		_rects.push_back(rect);
++		if (_rects.size() > MaxRects)
++			joinCheapest();
++	}
++
++	void clear()
++	{
++		_rects.clear();
++	}
++
++	[[nodiscard]] bool empty() const
++	{
++		return _rects.empty();
++	}
++
++	[[nodiscard]] const std::vector<SDL_Rect>& rects() const
++	{
++		return _rects;
++	}
++
++  private:
++	static int64_t area(const SDL_Rect& r)
++	{
++		return static_cast<int64_t>(r.w) * r.h;
++	}
++
++	static SDL_Rect join(const SDL_Rect& a, const SDL_Rect& b)
++	{
++		const int left = SDL_min(a.x, b.x);
++		const int top = SDL_min(a.y, b.y);
++		const int right = SDL_max(a.x + a.w, b.x + b.w);
++		const int bottom = SDL_max(a.y + a.h, b.y + b.h);
++		return { left, top, right - left, bottom - top };
++	}
++
++	void joinCheapest()
++	{
++		size_t first = 0;
++		size_t second = 1;
++		int64_t best = INT64_MAX;
++		for (size_t x = 0; x < _rects.size(); x++)
++		{
++			for (size_t y = x + 1; y < _rects.size(); y++)
++			{
++				const int64_t cost =
++				    area(join(_rects[x], _rects[y])) - area(_rects[x]) - area(_rects[y]);
++				if (cost < best)
++				{
++					best = cost;
++					first = x;
++					second = y;
++				}
++			}
++		}
++		const SDL_Rect joined = join(_rects[first], _rects[second]);
++		_rects.erase(_rects.begin() + static_cast<std::ptrdiff_t>(second));
++		_rects.erase(_rects.begin() + static_cast<std::ptrdiff_t>(first));
++		add(joined);
++	}
++
++	std::vector<SDL_Rect> _rects;
++};
++
++/** @brief Two copies of the desktop, so that the UI thread reads one without holding a lock while
++ *  the session writes the other.
++ *
++ *  The session commits the areas of a finished update to the back copy. The UI takes the back copy
++ *  as the new front together with everything that changed since the frame it took before. What the
++ *  former front lacks is copied with the next update, from the session's own buffer: it is the area
++ *  that just changed, which a video or a scrolled page changes again anyway.
++ *
++ *  Every member needs the caller's lock. The pixels of a taken frame do not: they stay unchanged
++ *  until the next take(), also when the desktop is resized or closed meanwhile. */
++class SdlFrameExchange
++{
++  public:
++	struct Frame
++	{
++		std::shared_ptr<SDL_Surface> surface;
++		std::vector<SDL_Rect> damage; /* empty if nothing changed since the last frame */
++	};
++
++	[[nodiscard]] bool reset(SDL_Surface* source)
++	{
++		clear();
++		_front = { SDL_DuplicateSurface(source), SDL_DestroySurface };
++		_back = { SDL_DuplicateSurface(source), SDL_DestroySurface };
++		if (!_front || !_back)
++		{
++			clear();
++			return false;
++		}
++		/* whatever the UI shows is of the former desktop */
++		_damage.add({ 0, 0, source->w, source->h });
++		return true;
++	}
++
++	void clear()
++	{
++		_front.reset();
++		_back.reset();
++		_damage.clear();
++		_stale.clear();
++		_notified = false;
++	}
++
++	[[nodiscard]] bool active() const
++	{
++		return _back != nullptr;
++	}
++
++	/** @brief Copy the changed areas of a finished update.
++	 *  @param notify set if the UI has to be told: it has not been since it last looked */
++	[[nodiscard]] bool commit(SDL_Surface* source, const std::vector<SDL_Rect>& rects, bool& notify)
++	{
++		notify = false;
++		const SDL_Rect bounds{ 0, 0, _back->w, _back->h };
++		SdlDamage changed;
++		for (const auto& rect : rects)
++		{
++			SDL_Rect clipped{};
++			if (SDL_GetRectIntersection(&rect, &bounds, &clipped))
++				changed.add(clipped);
++		}
++		if (changed.empty())
++			return true;
++
++		for (const auto& rect : changed.rects())
++		{
++			_damage.add(rect);
++			_stale.add(rect);
++		}
++		for (const auto& rect : _stale.rects())
++		{
++			if (!SDL_BlitSurface(source, &rect, _back.get(), &rect))
++				return false;
++		}
++		_stale.clear();
++		notify = !_notified;
++		_notified = true;
++		return true;
++	}
++
++	/** @brief The UI is looking: the next update has to tell it again */
++	void acknowledge()
++	{
++		_notified = false;
++	}
++
++	/** @brief The newest finished frame */
++	[[nodiscard]] Frame take()
++	{
++		/* no update since the last frame, or since the desktop was created: both copies match */
++		if (_damage.empty())
++			return { _front, {} };
++
++		/* stale areas are only left when nothing was committed after the last take() */
++		std::swap(_front, _back);
++		_stale = std::exchange(_damage, {});
++		return { _front, _stale.rects() };
++	}
++
++  private:
++	std::shared_ptr<SDL_Surface> _front;
++	std::shared_ptr<SDL_Surface> _back;
++	SdlDamage _damage; /* changed since the last take() */
++	SdlDamage _stale;  /* older in the back copy than in the front copy */
++	bool _notified = false;
++};
+diff --git a/client/SDL/SDL3/sdl_window.cpp b/client/SDL/SDL3/sdl_window.cpp
+index 2c68e70..21e489c 100644
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -82,7 +82,8 @@ SdlWindow::SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect&
+ SdlWindow::SdlWindow(SdlWindow&& other) noexcept
+     : _window(other._window), _videoOverlays(std::move(other._videoOverlays)),
+       _renderer(other._renderer), _renderTarget(other._renderTarget),
+-      _gdiTexture(other._gdiTexture), _overlayPainter(std::move(other._overlayPainter)),
++      _gdiTexture(other._gdiTexture), _presentGdiTexture(other._presentGdiTexture),
++      _overlayPainter(std::move(other._overlayPainter)),
+       _gdiTextureW(other._gdiTextureW), _gdiTextureH(other._gdiTextureH),
+       _initialW(other._initialW), _initialH(other._initialH), _displayID(other._displayID),
+       _layoutPosition(other._layoutPosition), _offset_x(other._offset_x),
+@@ -419,8 +420,42 @@ bool SdlWindow::drawScaledRects(SDL_Surface* surface, const SDL_FPoint& scale,
+ 	return true;
+ }
+ 
++bool SdlWindow::drawFrame(SDL_Surface* surface, const SDL_FPoint& scale, bool everything,
++                          const std::vector<SDL_Rect>& damage)
++{
++	if (!_renderer || !surface)
++		return false;
++
++	const std::vector<SDL_Rect> all{ { 0, 0, surface->w, surface->h } };
++	/* a new texture holds nothing yet */
++	const bool recreate =
++	    !_gdiTexture || (_gdiTextureW != surface->w) || (_gdiTextureH != surface->h);
++	for (const auto& rect : (everything || recreate) ? all : damage)
++	{
++		if (!upload(surface, rect))
++			return false;
++	}
++
++	int w = 0;
++	int h = 0;
++	const bool wasDirect = _presentGdiTexture;
++	_presentGdiTexture = SDL_GetWindowSizeInPixels(_window, &w, &h) && (w == surface->w) &&
++	                     (h == surface->h) && (scale.x == 1.0f) && (scale.y == 1.0f);
++	if (_presentGdiTexture)
++		return true;
++
++	/* Everything is uploaded before anything is drawn, see drawScaledRects. */
++	for (const auto& rect : (everything || recreate || wasDirect) ? all : damage)
++	{
++		if (!render(rect, scaledDstRect(scale, rect)))
++			return false;
++	}
++	return true;
++}
++
+ bool SdlWindow::fill(Uint8 r, Uint8 g, Uint8 b, Uint8 a)
+ {
++	_presentGdiTexture = false;
+ 	if (_renderer)
+ 	{
+ 		ensureRenderTarget();
+@@ -648,8 +683,6 @@ bool SdlWindow::upload(SDL_Surface* surface, const SDL_Rect& srcRect)
+ 	if (!_renderer || !surface)
+ 		return false;
+ 
+-	ensureRenderTarget();
+-
+ 	if (!ensureGdiTexture(surface))
+ 		return false;
+ 
+@@ -679,6 +712,8 @@ bool SdlWindow::render(const SDL_Rect& srcRect, const SDL_Rect& dstRect)
+ 	if (!_renderer || !_gdiTexture)
+ 		return false;
+ 
++	ensureRenderTarget();
++
+ 	/* Render onto persistent render target to accumulate dirty rects */
+ 	if (!SDL_SetRenderTarget(_renderer, _renderTarget))
+ 		return false;
+@@ -711,12 +746,14 @@ void SdlWindow::updateSurface(const SdlOverlay* overlay)
+ 		_uploadRects = 0;
+ 	}
+ 
+-	ensureRenderTarget();
++	if (!_presentGdiTexture)
++		ensureRenderTarget();
+ 
+ 	/* Copy accumulated render target to screen and present */
+ 	if (!SDL_SetRenderTarget(_renderer, nullptr))
+ 		return;
+-	if (!SDL_RenderTexture(_renderer, _renderTarget, nullptr, nullptr))
++	if (!SDL_RenderTexture(_renderer, _presentGdiTexture ? _gdiTexture : _renderTarget, nullptr,
++	                       nullptr))
+ 		return;
+ 	drawVideoOverlays();
+ 	/* over the picture, never into it */
+diff --git a/client/SDL/SDL3/sdl_window.hpp b/client/SDL/SDL3/sdl_window.hpp
+index 632a7a5..b99084e 100644
+--- a/client/SDL/SDL3/sdl_window.hpp
++++ b/client/SDL/SDL3/sdl_window.hpp
+@@ -95,6 +95,13 @@ class SdlWindow
+ 	[[nodiscard]] bool drawScaledRects(SDL_Surface* surface, const SDL_FPoint& scale,
+ 	                                   const std::vector<SDL_Rect>& rects = {});
+ 
++	/** @brief Draw a desktop frame, only its damage unless everything is asked for.
++	 *
++	 *  At a scale of 1 in a window of the same size, updateSurface() then presents the uploaded
++	 *  frame itself, without a second full screen copy in between. */
++	[[nodiscard]] bool drawFrame(SDL_Surface* surface, const SDL_FPoint& scale, bool everything,
++	                             const std::vector<SDL_Rect>& damage);
++
+ 	[[nodiscard]] bool fill(Uint8 r = 0x00, Uint8 g = 0x00, Uint8 b = 0x00, Uint8 a = 0xff);
+ 
+ 	[[nodiscard]] bool blit(SDL_Surface* surface, const SDL_Rect& src, SDL_Rect& dst);
+@@ -164,6 +171,7 @@ class SdlWindow
+ 	SDL_Renderer* _renderer = nullptr;
+ 	SDL_Texture* _renderTarget = nullptr;
+ 	SDL_Texture* _gdiTexture = nullptr;
++	bool _presentGdiTexture = false; /* it is the whole picture, _renderTarget is out of date */
+ 	std::unique_ptr<SdlOverlayPainter> _overlayPainter;
+ 	int _gdiTextureW = 0;
+ 	int _gdiTextureH = 0;
+diff --git a/client/SDL/SDL3/test/TestSDLFrameExchange.cpp b/client/SDL/SDL3/test/TestSDLFrameExchange.cpp
+new file mode 100644
+index 0000000..5a4a7a4
+--- /dev/null
++++ b/client/SDL/SDL3/test/TestSDLFrameExchange.cpp
+@@ -0,0 +1,387 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * SDL Client frame exchange tests
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#define SDL_MAIN_HANDLED
++#include <SDL3/SDL_main.h>
++
++#include "../sdl_frame_exchange.hpp"
++#include "../sdl_window.hpp"
++
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <random>
++#include <thread>
++#include <vector>
++
++using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
++
++/* only ever in the session's buffer, between two updates */
++static constexpr Uint32 Unfinished = 0xFFDEAD01;
++
++[[nodiscard]] static bool expect(bool value, const char* message)
++{
++	if (!value)
++		(void)fprintf(stderr, "FAIL: %s\n", message);
++	return value;
++}
++
++[[nodiscard]] static Surface makeSurface(int w, int h)
++{
++	Surface surface(SDL_CreateSurface(w, h, SDL_PIXELFORMAT_BGRA32), SDL_DestroySurface);
++	if (surface)
++	{
++		SDL_SetSurfaceBlendMode(surface.get(), SDL_BLENDMODE_NONE);
++		SDL_FillSurfaceRect(surface.get(), nullptr, 0xFF000000);
++	}
++	return surface;
++}
++
++[[nodiscard]] static Uint32* row(SDL_Surface* surface, int y)
++{
++	return reinterpret_cast<Uint32*>(static_cast<Uint8*>(surface->pixels) + 1ll * y * surface->pitch);
++}
++
++[[nodiscard]] static bool same(SDL_Surface* a, SDL_Surface* b)
++{
++	if ((a->w != b->w) || (a->h != b->h))
++		return false;
++	for (int y = 0; y < a->h; y++)
++	{
++		if (memcmp(row(a, y), row(b, y), sizeof(Uint32) * static_cast<size_t>(a->w)) != 0)
++			return false;
++	}
++	return true;
++}
++
++[[nodiscard]] static SDL_Rect randomRect(std::mt19937& rng, int w, int h, int limit)
++{
++	const int rw = 1 + static_cast<int>(rng() % static_cast<unsigned>(SDL_min(limit, w)));
++	const int rh = 1 + static_cast<int>(rng() % static_cast<unsigned>(SDL_min(limit, h)));
++	return { static_cast<int>(rng() % static_cast<unsigned>(w - rw + 1)),
++		     static_cast<int>(rng() % static_cast<unsigned>(h - rh + 1)), rw, rh };
++}
++
++[[nodiscard]] static int64_t pixels(const std::vector<SDL_Rect>& rects)
++{
++	int64_t sum = 0;
++	for (const auto& r : rects)
++		sum += 1ll * r.w * r.h;
++	return sum;
++}
++
++[[nodiscard]] static bool testDamage()
++{
++	bool rc = true;
++	SdlDamage damage;
++	damage.add({ 0, 0, 16, 16 });
++	damage.add({ 2288, 1424, 16, 16 });
++	rc &= expect((damage.rects().size() == 2) && (pixels(damage.rects()) == 512),
++	             "opposite corners stay two small rectangles");
++	damage.clear();
++	for (int y = 0; y < 1408; y += 64)
++	{
++		for (int x = 0; x < 2304; x += 64)
++			damage.add({ x, y, 64, 64 });
++	}
++	rc &= expect((damage.rects().size() == 1) && (pixels(damage.rects()) == 2304ll * 1408),
++	             "tiles of a full frame become one rectangle");
++	damage.clear();
++	damage.add({ 5, 5, 0, 10 });
++	rc &= expect(damage.empty(), "an empty rectangle is no damage");
++
++	std::mt19937 rng(7);
++	for (int round = 0; round < 300; round++)
++	{
++		std::vector<Uint8> map(256ull * 160);
++		SdlDamage d;
++		std::vector<SDL_Rect> added;
++		for (unsigned x = 0; x < 1 + rng() % 40; x++)
++		{
++			added.push_back(randomRect(rng, 256 * 8, 160 * 8, 200));
++			d.add(added.back());
++		}
++		rc &= expect(d.rects().size() <= SdlDamage::MaxRects, "the number of rectangles is limited");
++		for (const auto& r : added)
++		{
++			/* a rectangle may be covered by several: check its corners */
++			for (int c = 0; c < 4; c++)
++			{
++				const SDL_Point p{ r.x + ((c & 1) ? r.w - 1 : 0), r.y + ((c & 2) ? r.h - 1 : 0) };
++				bool in = false;
++				for (const auto& o : d.rects())
++					in |= SDL_PointInRect(&p, &o);
++				rc &= expect(in, "every added rectangle is covered");
++			}
++		}
++		if (!rc)
++			return false;
++	}
++	return rc;
++}
++
++/* One update of the session: paint areas unfinished, then finish and commit them. The first and last
++ * pixel carry the number of the update: a frame that mixes two updates shows different ones. */
++class Session
++{
++  public:
++	Session(SdlFrameExchange& frames, std::mutex& lock, int w, int h, unsigned seed)
++	    : _frames(frames), _lock(lock), _primary(makeSurface(w, h)), _rng(seed)
++	{
++	}
++
++	[[nodiscard]] SDL_Surface* primary() const
++	{
++		return _primary.get();
++	}
++
++	[[nodiscard]] bool update(Uint32 number, int limit, bool& notify)
++	{
++		const int w = _primary->w;
++		const int h = _primary->h;
++		std::vector<SDL_Rect> rects{ { 0, 0, 1, 1 }, { w - 1, h - 1, 1, 1 } };
++		const unsigned count = 1 + _rng() % 6;
++		for (unsigned x = 0; x < count; x++)
++			rects.push_back(randomRect(_rng, w, h, limit));
++		for (const auto& r : rects)
++			SDL_FillSurfaceRect(_primary.get(), &r, Unfinished);
++		for (const auto& r : rects)
++			SDL_FillSurfaceRect(_primary.get(), &r, 0xFF000000 | (_rng() & 0x7FFFFF));
++		row(_primary.get(), 0)[0] = 0xFF800000 | number;
++		row(_primary.get(), h - 1)[w - 1] = 0xFF800000 | number;
++
++		const std::scoped_lock guard(_lock);
++		return _frames.commit(_primary.get(), rects, notify);
++	}
++
++  private:
++	SdlFrameExchange& _frames;
++	std::mutex& _lock;
++	Surface _primary;
++	std::mt19937 _rng;
++};
++
++/* What a texture shows that only receives the damage of each frame */
++[[nodiscard]] static bool applyDamage(SDL_Surface* screen, const SdlFrameExchange::Frame& frame)
++{
++	for (const auto& r : frame.damage)
++	{
++		if (!SDL_BlitSurface(frame.surface.get(), &r, screen, &r))
++			return false;
++	}
++	return true;
++}
++
++[[nodiscard]] static bool testBacklog()
++{
++	SdlFrameExchange frames;
++	std::mutex lock;
++	Session session(frames, lock, 320, 200, 3);
++	auto screen = makeSurface(320, 200);
++	if (!expect(session.primary() && screen && frames.reset(session.primary()), "create surfaces"))
++		return false;
++
++	int notified = 0;
++	for (Uint32 x = 1; x <= 600; x++)
++	{
++		bool notify = false;
++		if (!expect(session.update(x, 60, notify), "commit"))
++			return false;
++		notified += notify ? 1 : 0;
++	}
++	bool rc = expect(notified == 1, "600 updates before the UI looks are one notification");
++	frames.acknowledge();
++	rc &= expect(applyDamage(screen.get(), frames.take()) && same(screen.get(), session.primary()),
++	             "one draw shows the result of all of them");
++	const auto idle = frames.take();
++	rc &= expect(idle.damage.empty() && idle.surface && same(idle.surface.get(), session.primary()),
++	             "a redraw without news still has the complete picture");
++
++	/* the second copy catches up although the first update after a take is elsewhere */
++	bool notify = false;
++	rc &= expect(session.update(601, 4, notify) && notify, "the next update notifies again");
++	frames.acknowledge();
++	const auto next = frames.take();
++	rc &= expect(same(next.surface.get(), session.primary()), "both copies are complete");
++
++	/* a resize: the old frame stays readable, everything of the new desktop is damage */
++	auto larger = makeSurface(400, 300);
++	rc &= expect(larger && frames.reset(larger.get()), "resize");
++	rc &= expect(same(next.surface.get(), session.primary()), "a taken frame outlives a resize");
++	const auto resized = frames.take();
++	rc &= expect((resized.surface->w == 400) && (pixels(resized.damage) == 400ll * 300),
++	             "a new desktop is drawn completely");
++	frames.clear();
++	rc &= expect(!frames.active() && !frames.take().surface, "a closed desktop has no frame");
++	return rc;
++}
++
++[[nodiscard]] static bool testThreads()
++{
++	constexpr Uint32 updates = 4000;
++	SdlFrameExchange frames;
++	std::mutex lock;
++	Session session(frames, lock, 512, 320, 11);
++	auto screen = makeSurface(512, 320);
++	if (!expect(session.primary() && screen && frames.reset(session.primary()), "create surfaces"))
++		return false;
++
++	std::atomic<int> events = 0;
++	std::atomic<bool> done = false;
++	std::atomic<bool> ok = true;
++	std::thread producer(
++	    [&]
++	    {
++		    for (Uint32 x = 1; x <= updates; x++)
++		    {
++			    bool notify = false;
++			    if (!session.update(x, 300, notify))
++				    ok = false;
++			    if (notify)
++				    events++;
++			    if (x % 8 == 0)
++				    std::this_thread::yield();
++		    }
++		    done = true;
++	    });
++
++	bool rc = true;
++	size_t drawn = 0;
++	while (rc)
++	{
++		const bool last = done;
++		if (events.exchange(0) > 0)
++		{
++			SdlFrameExchange::Frame frame;
++			{
++				const std::scoped_lock guard(lock);
++				frames.acknowledge();
++			}
++			{
++				const std::scoped_lock guard(lock);
++				frame = frames.take();
++			}
++			/* without the lock, like an upload */
++			drawn++;
++			auto surface = frame.surface.get();
++			rc &= expect(applyDamage(screen.get(), frame), "draw");
++			rc &= expect(same(screen.get(), surface), "the damage is everything that changed");
++			rc &= expect(row(surface, 0)[0] == row(surface, surface->h - 1)[surface->w - 1],
++			             "a frame never mixes two updates");
++			for (int y = 0; rc && (y < surface->h); y++)
++			{
++				for (int x = 0; x < surface->w; x++)
++				{
++					if (row(surface, y)[x] == Unfinished)
++						rc = expect(false, "a frame never shows an unfinished update");
++				}
++			}
++			rc &= expect(same(screen.get(), surface), "a taken frame does not change");
++		}
++		else if (last)
++			break;
++	}
++	producer.join();
++	rc &= expect(ok, "every update is committed");
++	rc &= expect(same(screen.get(), session.primary()), "the last update is on the screen");
++	(void)printf("threads: %u updates, %zu drawn\n", updates, drawn);
++	return rc;
++}
++
++[[nodiscard]] static bool shows(SdlWindow& window, SDL_Surface* expected)
++{
++	window.updateSurface();
++	Surface raw(SDL_RenderReadPixels(window.renderer(), nullptr), SDL_DestroySurface);
++	if (!raw)
++		return false;
++	Surface shown(SDL_ConvertSurface(raw.get(), SDL_PIXELFORMAT_BGRA32), SDL_DestroySurface);
++	return shown && same(shown.get(), expected);
++}
++
++[[nodiscard]] static bool testWindow()
++{
++	constexpr int W = 480;
++	constexpr int H = 300;
++	SdlFrameExchange frames;
++	std::mutex lock;
++	Session session(frames, lock, W, H, 5);
++	if (!expect(session.primary() && frames.reset(session.primary()), "create surfaces"))
++		return false;
++
++	auto window = SdlWindow::create(SDL_GetPrimaryDisplay(), "test", 0, { 0, 0, W, H });
++	if (!expect(window.window() && window.renderer(), "create a window"))
++		return false;
++
++	const SDL_FPoint one{ 1.0f, 1.0f };
++	const SDL_FPoint two{ 2.0f, 2.0f };
++	bool rc = true;
++	bool notify = false;
++	Uint32 number = 0;
++	const auto step = [&](const SDL_FPoint& scale, bool everything)
++	{
++		if (!session.update(++number, 90, notify))
++			return false;
++		const auto frame = frames.take();
++		return window.drawFrame(frame.surface.get(), scale, everything, frame.damage);
++	};
++	for (int round = 0; rc && (round < 5); round++)
++	{
++		for (int x = 0; rc && (x < 40); x++)
++			rc = expect(step(one, false) && shows(window, session.primary()),
++			            "the window shows every update at its own size");
++
++		/* a window of another size goes through the render target, and back */
++		rc &= expect(SDL_SetWindowSize(window.window(), 2 * W, 2 * H) && window.fill() &&
++		                 step(two, true),
++		             "scale up");
++		for (int x = 0; rc && (x < 5); x++)
++			rc = expect(step(two, false), "draw scaled");
++		window.updateSurface();
++		rc &= expect(SDL_SetWindowSize(window.window(), W, H), "scale back");
++		rc &= expect(step(one, round % 2 == 0) && shows(window, session.primary()),
++		             "nothing of the scaled picture is left");
++	}
++
++	/* the desktop shrinks inside the same window, then fits again */
++	Session small(frames, lock, W / 2, H / 2, 9);
++	rc &= expect(frames.reset(small.primary()) && small.update(++number, 40, notify), "shrink");
++	auto frame = frames.take();
++	rc &= expect(window.drawFrame(frame.surface.get(), one, false, frame.damage), "draw smaller");
++	window.updateSurface();
++	rc &= expect(frames.reset(session.primary()) && step(one, false) &&
++	                 shows(window, session.primary()),
++	             "a resized desktop is complete");
++	return rc;
++}
++
++int main()
++{
++	SDL_SetMainReady();
++	SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
++	SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");
++	if (!SDL_Init(SDL_INIT_VIDEO))
++	{
++		(void)fprintf(stderr, "FAIL: initialize SDL: %s\n", SDL_GetError());
++		return EXIT_FAILURE;
++	}
++	const bool rc = testDamage() && testBacklog() && testThreads() && testWindow();
++	SDL_Quit();
++	return rc ? EXIT_SUCCESS : EXIT_FAILURE;
++}

@@ -1,0 +1,955 @@
+diff --git a/include/freerdp/utils/perf_stats.h b/include/freerdp/utils/perf_stats.h
+index cd1e276..f7c3c5e 100644
+--- a/include/freerdp/utils/perf_stats.h
++++ b/include/freerdp/utils/perf_stats.h
+@@ -31,6 +31,12 @@ extern "C"
+ 	{
+ 		FREERDP_PERF_DECODE,           /**< H.264 decoder, per picture */
+ 		FREERDP_PERF_CONVERT,          /**< AVC444 merge and RGB conversion, per picture */
++		FREERDP_PERF_CONVERT_RECTS,    /**< rectangles the server sent for a picture */
++		FREERDP_PERF_CONVERT_PIECES,   /**< pieces they were joined to, for each pass over them */
++		FREERDP_PERF_CONVERT_PIXELS,   /**< pixels of a pass */
++		FREERDP_PERF_QUEUE_PDUS,       /**< graphics PDUs waiting when another one arrives */
++		FREERDP_PERF_QUEUE_BYTES,      /**< and their size */
++		FREERDP_PERF_QUEUE_DELAY,      /**< how long a graphics PDU waited */
+ 		FREERDP_PERF_FRAME_INTERVAL,   /**< between finished session updates */
+ 		FREERDP_PERF_COMMIT_WAIT,      /**< session waits for the UI's lock */
+ 		FREERDP_PERF_COMMIT_COPY,      /**< copy of the finished update */
+diff --git a/libfreerdp/codec/h264.c b/libfreerdp/codec/h264.c
+index 2875452..1cc1cc7 100644
+--- a/libfreerdp/codec/h264.c
++++ b/libfreerdp/codec/h264.c
+@@ -1334,27 +1334,31 @@ fail:
+ 	return FALSE;
+ }
+ 
+-/* Decode a picture of an AVC444 frame and merge it into the 4:4:4 planes.
++/* Decode a picture of an AVC444 frame.
+  * Returns 1 for a picture, 0 for none (parameter sets only) and a negative value for a failure.
+  * start is when the picture was decoded, for the statistics */
+ WINPR_ATTR_NODISCARD
+ static int avc444_decode_picture(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize,
+                                  UINT32 nDstHeight, const RECTANGLE_16* rects, UINT32 nrRects,
+-                                 avc444_frame_type type, UINT64* start)
++                                 UINT64* start)
+ {
+ 	const int status = log_decompress(h264, pSrcData, SrcSize, rects, nrRects);
+ 	if (status <= 0)
+ 		return status;
+ 	*start = freerdp_perf_now();
++	freerdp_perf_add(FREERDP_PERF_CONVERT_RECTS, nrRects);
+ 
+-	if (!avc444_ensure_buffer(h264, nDstHeight))
+-		return -1;
++	return avc444_ensure_buffer(h264, nDstHeight) ? 1 : -1;
++}
+ 
+-	const BYTE* pYUVData[3] = { h264->pYUVData[0], h264->pYUVData[1], h264->pYUVData[2] };
+-	if (!yuv444_context_combine(h264->yuv, (BYTE)type, pYUVData, h264->iStride, h264->nv12,
+-	                            h264->pYUV444Data, h264->iYUV444Stride, rects, nrRects))
+-		return -1;
+-	return 1;
++/* Merge the decoded picture into the 4:4:4 planes, one rectangle at a time */
++WINPR_ATTR_NODISCARD
++static BOOL avc444_combine(H264_CONTEXT* h264, const RECTANGLE_16* rects, UINT32 nrRects,
++                           avc444_frame_type type)
++{
++	const BYTE* planes[3] = { h264->pYUVData[0], h264->pYUVData[1], h264->pYUVData[2] };
++	return yuv444_context_combine(h264->yuv, (BYTE)type, planes, h264->iStride, h264->nv12,
++	                              h264->pYUV444Data, h264->iYUV444Stride, rects, nrRects);
+ }
+ 
+ WINPR_ATTR_NODISCARD
+@@ -1366,6 +1370,20 @@ static BOOL avc444_to_rgb(H264_CONTEXT* h264, UINT32 height, BYTE* pDstData, UIN
+ 	                             pDstData, nDstStep, rects, nrRects);
+ }
+ 
++/* The same for a region set before, both steps at once. type is ignored without merge */
++WINPR_ATTR_NODISCARD
++static BOOL avc444_process_region(H264_CONTEXT* h264, YUV_REGION region, BOOL merge,
++                                  avc444_frame_type type, const YUV_RGB* rgb)
++{
++	const YUV_MERGE picture = { .type = (BYTE)type,
++		                        .nv12 = h264->nv12,
++		                        .planes = { h264->pYUVData[0], h264->pYUVData[1],
++		                                    h264->pYUVData[2] },
++		                        .strides = h264->iStride };
++	return yuv444_region_process(h264->yuv, region, merge ? &picture : nullptr, h264->pYUV444Data,
++	                             h264->iYUV444Stride, rgb);
++}
++
+ WINPR_ATTR_NODISCARD
+ static BOOL avc444_process_rects(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize,
+                                  BYTE* pDstData, UINT32 DstFormat, UINT32 nDstStep,
+@@ -1374,11 +1392,18 @@ static BOOL avc444_process_rects(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
+ {
+ 	UINT64 start = 0;
+ 	const int status =
+-	    avc444_decode_picture(h264, pSrcData, SrcSize, nDstHeight, rects, nrRects, type, &start);
++	    avc444_decode_picture(h264, pSrcData, SrcSize, nDstHeight, rects, nrRects, &start);
+ 	if (status <= 0)
+ 		return status == 0;
+ 
+-	if (!avc444_to_rgb(h264, h264->YUVHeight, pDstData, DstFormat, nDstStep, rects, nrRects))
++	if (yuv444_region_set(h264->yuv, YUV_REGION_CHROMA, (BYTE)type, rects, nrRects))
++	{
++		const YUV_RGB rgb = { .format = DstFormat, .data = pDstData, .stride = nDstStep };
++		if (!avc444_process_region(h264, YUV_REGION_CHROMA, TRUE, type, &rgb))
++			return FALSE;
++	}
++	else if (!avc444_combine(h264, rects, nrRects, type) ||
++	         !avc444_to_rgb(h264, h264->YUVHeight, pDstData, DstFormat, nDstStep, rects, nrRects))
+ 		return FALSE;
+ 	freerdp_perf_since(FREERDP_PERF_CONVERT, start);
+ 
+@@ -1439,35 +1464,64 @@ static BOOL avc444_process_both(H264_CONTEXT* h264, const RECTANGLE_16* rects, U
+                                 UINT32 nDstHeight, avc444_frame_type chroma, BOOL* picture)
+ {
+ 	UINT64 start = 0;
+-	const int luma = avc444_decode_picture(h264, pSrcData, SrcSize, nDstHeight, rects, nrRects,
+-	                                       AVC444_LUMA, &start);
++	const YUV_RGB rgb = { .format = DstFormat, .data = pDstData, .stride = nDstStep };
++	const int luma =
++	    avc444_decode_picture(h264, pSrcData, SrcSize, nDstHeight, rects, nrRects, &start);
+ 	if (luma < 0)
+ 		return FALSE;
+ 
++	const BOOL regions =
++	    yuv444_region_set(h264->yuv, YUV_REGION_LUMA, AVC444_LUMA, rects, nrRects) &&
++	    yuv444_region_set(h264->yuv, YUV_REGION_CHROMA, (BYTE)chroma, auxRects, nrAuxRects);
+ 	const UINT32 height = h264->YUVHeight;
+ 	BOOL pending = luma > 0;
+-	if (pending && !avc444_aux_covers_luma(rects, nrRects, auxRects, nrAuxRects))
++	if (pending && regions)
++	{
++		if (!avc444_process_region(h264, YUV_REGION_LUMA, TRUE, AVC444_LUMA, nullptr))
++			return FALSE;
++	}
++	else if (pending)
+ 	{
+-		if (!avc444_to_rgb(h264, height, pDstData, DstFormat, nDstStep, rects, nrRects))
++		if (!avc444_combine(h264, rects, nrRects, AVC444_LUMA))
+ 			return FALSE;
+-		pending = FALSE;
++		if (!avc444_aux_covers_luma(rects, nrRects, auxRects, nrAuxRects))
++		{
++			if (!avc444_to_rgb(h264, height, pDstData, DstFormat, nDstStep, rects, nrRects))
++				return FALSE;
++			pending = FALSE;
++		}
+ 	}
+ 	if (luma > 0)
+ 		freerdp_perf_since(FREERDP_PERF_CONVERT, start);
+ 
+ 	const int aux = avc444_decode_picture(h264, pAuxSrcData, AuxSrcSize, nDstHeight, auxRects,
+-	                                      nrAuxRects, chroma, &start);
+-	/* nothing completes the first picture: show it as it is */
+-	if ((aux <= 0) && pending &&
+-	    !avc444_to_rgb(h264, height, pDstData, DstFormat, nDstStep, rects, nrRects))
+-		return FALSE;
+-	if (aux < 0)
+-		return FALSE;
+-	if ((aux > 0) && !avc444_to_rgb(h264, h264->YUVHeight, pDstData, DstFormat, nDstStep, auxRects,
+-	                                nrAuxRects))
+-		return FALSE;
++	                                      nrAuxRects, &start);
++	BOOL rc = TRUE;
++	if (aux > 0)
++	{
++		if (regions)
++		{
++			rc = avc444_process_region(h264, YUV_REGION_CHROMA, TRUE, chroma, &rgb);
++			/* what only the first picture updated is left */
++			yuv444_region_subtract(h264->yuv, YUV_REGION_LUMA, YUV_REGION_CHROMA);
++		}
++		else
++		{
++			rc = avc444_combine(h264, auxRects, nrAuxRects, chroma) &&
++			     avc444_to_rgb(h264, h264->YUVHeight, pDstData, DstFormat, nDstStep, auxRects,
++			                   nrAuxRects);
++			pending = FALSE;
++		}
++	}
++	/* without an auxiliary picture nothing completes the first one: show it as it is */
++	if (pending && regions)
++		rc = avc444_process_region(h264, YUV_REGION_LUMA, FALSE, AVC444_LUMA, &rgb) && rc;
++	else if (pending)
++		rc = avc444_to_rgb(h264, height, pDstData, DstFormat, nDstStep, rects, nrRects) && rc;
+ 	if (aux > 0)
+ 		freerdp_perf_since(FREERDP_PERF_CONVERT, start);
++	if ((aux < 0) || !rc)
++		return FALSE;
+ 
+ 	if ((luma > 0) || (aux > 0))
+ 		*picture = TRUE;
+diff --git a/libfreerdp/codec/yuv.c b/libfreerdp/codec/yuv.c
+index 31c0b56..052b32f 100644
+--- a/libfreerdp/codec/yuv.c
++++ b/libfreerdp/codec/yuv.c
+@@ -1,6 +1,7 @@
+ #include <winpr/sysinfo.h>
+ #include <winpr/assert.h>
+ #include <winpr/cast.h>
++#include <winpr/interlocked.h>
+ #include <winpr/pool.h>
+ 
+ #include <freerdp/settings.h>
+@@ -8,6 +9,7 @@
+ #include <freerdp/primitives.h>
+ #include <freerdp/log.h>
+ #include <freerdp/codec/yuv.h>
++#include <freerdp/utils/perf_stats.h>
+ 
+ #include "yuv_internal.h"
+ 
+@@ -61,6 +63,38 @@ typedef struct
+ 	UINT32 iStride[3];
+ } YUV_ENCODE_WORK_PARAM;
+ 
++/* A cell of a region: the four columns and two rows the chroma packing of AVC444v2 and the chroma
++ * filter of the RGB conversion treat as a unit */
++#define YUV_CELL_WIDTH 4u
++#define YUV_CELL_HEIGHT 2u
++
++/* No piece of work is higher, and pieces end at multiples of it: AVC444v1 packs chroma in blocks of
++ * 16 rows, and the samples of a piece should fit into the cache */
++#define YUV_PIECE_HEIGHT 64u
++
++/* The threads help from this many pixels on, less is done before they wake up */
++#define YUV_HELP_AREA (192ull * 192ull)
++#define YUV_MAX_HELPERS 7u
++
++typedef struct
++{
++	UINT32 left; /* in cells, right excluded */
++	UINT32 right;
++	UINT32 top;
++} YUV_RUN;
++
++typedef struct
++{
++	const YUV_MERGE* merge;
++	const YUV_RGB* rgb;
++	BYTE* yuv[3];
++	const UINT32* yuvStride;
++	size_t shares; /* how many there are, next is the first one nobody took */
++	volatile LONG next;
++	volatile LONG failed;
++	volatile LONG helping; /* helpers that may still use the job */
++} YUV_REGION_JOB;
++
+ struct S_YUV_CONTEXT
+ {
+ 	UINT32 width, height;
+@@ -73,8 +107,27 @@ struct S_YUV_CONTEXT
+ 	YUV_ENCODE_WORK_PARAM* work_enc_params;
+ 	YUV_PROCESS_WORK_PARAM* work_dec_params;
+ 	YUV_COMBINE_WORK_PARAM* work_combined_params;
++
++	/* regions, for decoding only */
++	UINT32 cellColumns;
++	UINT32 cellRows;
++	size_t cellWords; /* of a row */
++	UINT64* cells[YUV_REGION_COUNT];
++	YUV_RUN* runs[2]; /* of the row above and of the current one */
++	RECTANGLE_16* pieces;
++	size_t pieceCount;
++	size_t pieceCapacity;
++	UINT32* shares; /* the first piece of each share, and the end */
++	size_t shareCapacity;
++	PTP_WORK helpers[YUV_MAX_HELPERS];
++	UINT32 helperCount;
++	YUV_REGION_JOB job;
+ };
+ 
++WINPR_ATTR_NODISCARD
++static BOOL yuv_region_reset(YUV_CONTEXT* context);
++static void yuv_region_free(YUV_CONTEXT* context);
++
+ WINPR_ATTR_NODISCARD
+ static inline BOOL avc420_yuv_to_rgb(const BYTE* WINPR_RESTRICT pYUVData[3],
+                                      const UINT32 iStride[3],
+@@ -310,6 +363,8 @@ BOOL yuv_context_reset(YUV_CONTEXT* WINPR_RESTRICT context, UINT32 width, UINT32
+ 		context->work_objects = (PTP_WORK*)wtmp;
+ 		context->work_object_count = WINPR_ASSERTING_INT_CAST(uint32_t, count);
+ 	}
++	if (!context->encoder && !yuv_region_reset(context))
++		goto fail;
+ 	rc = TRUE;
+ fail:
+ 	return rc;
+@@ -340,6 +395,7 @@ void yuv_context_free(YUV_CONTEXT* context)
+ {
+ 	if (!context)
+ 		return;
++	yuv_region_free(context);
+ 	if (context->useThreads)
+ 	{
+ 		winpr_aligned_free((void*)context->work_objects);
+@@ -847,6 +903,21 @@ static BOOL yuv444_decode(YUV_CONTEXT* WINPR_RESTRICT context, BYTE type,
+ 	WINPR_ASSERT(dest);
+ 	WINPR_ASSERT(regionRects || (numRegionRects == 0));
+ 
++	/* a decoded picture that ends above a rectangle limits what is converted, see clamp */
++	BOOL complete = TRUE;
++	for (UINT32 x = 0; x < numRegionRects; x++)
++		complete = complete && (regionRects[x].bottom <= srcYuvHeight);
++	if (complete && yuv444_region_set(context, YUV_REGION_CHROMA, type, regionRects, numRegionRects))
++	{
++		const YUV_MERGE merge = { .type = type,
++			                      .nv12 = nv12,
++			                      .planes = { pYUVData[0], pYUVData[1], pYUVData[2] },
++			                      .strides = iStride };
++		const YUV_RGB rgb = { .format = DstFormat, .data = dest, .stride = nDstStep };
++		BYTE* yuv[3] = { pYUVDstData[0], pYUVDstData[1], pYUVDstData[2] };
++		return yuv444_region_process(context, YUV_REGION_CHROMA, &merge, yuv, iDstStride, &rgb);
++	}
++
+ 	if (!yuv444_context_combine(context, type, pYUVData, iStride, nv12, pYUVDstData, iDstStride,
+ 	                            regionRects, numRegionRects))
+ 		return FALSE;
+@@ -907,6 +978,387 @@ BOOL yuv420_context_decode_nv12(YUV_CONTEXT* WINPR_RESTRICT context,
+ 	                   dest, nDstStep, regionRects, numRegionRects);
+ }
+ 
++static void yuv_region_free(YUV_CONTEXT* context)
++{
++	WINPR_ASSERT(context);
++
++	for (UINT32 x = 0; x < context->helperCount; x++)
++		CloseThreadpoolWork(context->helpers[x]);
++	context->helperCount = 0;
++	for (size_t x = 0; x < ARRAYSIZE(context->cells); x++)
++	{
++		free(context->cells[x]);
++		context->cells[x] = nullptr;
++	}
++	for (size_t x = 0; x < ARRAYSIZE(context->runs); x++)
++	{
++		free(context->runs[x]);
++		context->runs[x] = nullptr;
++	}
++	free(context->pieces);
++	context->pieces = nullptr;
++	context->pieceCount = 0;
++	context->pieceCapacity = 0;
++	free(context->shares);
++	context->shares = nullptr;
++	context->shareCapacity = 0;
++}
++
++static void CALLBACK yuv_region_work_callback(PTP_CALLBACK_INSTANCE instance, void* context,
++                                              PTP_WORK work);
++
++static BOOL yuv_region_reset(YUV_CONTEXT* context)
++{
++	WINPR_ASSERT(context);
++
++	yuv_region_free(context);
++	context->cellColumns = (context->width + YUV_CELL_WIDTH - 1) / YUV_CELL_WIDTH;
++	context->cellRows = (context->height + YUV_CELL_HEIGHT - 1) / YUV_CELL_HEIGHT;
++	context->cellWords = (context->cellColumns + 63ull) / 64;
++	for (size_t x = 0; x < ARRAYSIZE(context->cells); x++)
++	{
++		context->cells[x] = calloc(context->cellWords * context->cellRows + 1, sizeof(UINT64));
++		if (!context->cells[x])
++			return FALSE;
++	}
++	for (size_t x = 0; x < ARRAYSIZE(context->runs); x++)
++	{
++		/* at most every other cell starts one */
++		context->runs[x] = calloc(context->cellColumns / 2ull + 1, sizeof(YUV_RUN));
++		if (!context->runs[x])
++			return FALSE;
++	}
++
++	if (!context->useThreads)
++		return TRUE;
++	SYSTEM_INFO info = WINPR_C_ARRAY_INIT;
++	GetNativeSystemInfo(&info);
++	/* the calling thread works as well */
++	const UINT32 count = MIN(info.dwNumberOfProcessors - 1, YUV_MAX_HELPERS);
++	for (UINT32 x = 0; x < count; x++)
++	{
++		context->helpers[x] = CreateThreadpoolWork(yuv_region_work_callback, context, nullptr);
++		if (!context->helpers[x])
++			return FALSE;
++		context->helperCount++;
++	}
++	return TRUE;
++}
++
++BOOL yuv444_region_set(YUV_CONTEXT* WINPR_RESTRICT context, YUV_REGION region, BYTE type,
++                       const RECTANGLE_16* WINPR_RESTRICT rects, UINT32 numRects)
++{
++	WINPR_ASSERT(context);
++	WINPR_ASSERT(rects || (numRects == 0));
++
++	UINT64* cells = context->cells[region];
++	if (!cells || context->encoder)
++		return FALSE;
++	memset(cells, 0, context->cellWords * context->cellRows * sizeof(UINT64));
++
++	const UINT32 rows = (type == AVC444_CHROMAv1) ? 16 : YUV_CELL_HEIGHT;
++	for (UINT32 x = 0; x < numRects; x++)
++	{
++		const RECTANGLE_16* r = &rects[x];
++		if ((r->left >= r->right) || (r->top >= r->bottom))
++			continue;
++		if ((r->right > context->width) || (r->bottom > context->height))
++			return FALSE;
++		/* an edge inside a unit is only fine where the picture ends */
++		if ((r->left % YUV_CELL_WIDTH != 0) || (r->top % rows != 0) ||
++		    ((r->right % YUV_CELL_WIDTH != 0) && (r->right != context->width)) ||
++		    ((r->bottom % rows != 0) && (r->bottom != context->height)))
++			return FALSE;
++
++		const UINT32 left = r->left / YUV_CELL_WIDTH;
++		const UINT32 last = (r->right - 1u) / YUV_CELL_WIDTH;
++		const size_t firstWord = left / 64;
++		const size_t lastWord = last / 64;
++		const UINT64 firstMask = UINT64_MAX << (left % 64);
++		const UINT64 lastMask = UINT64_MAX >> (63 - last % 64);
++		const UINT32 bottom = (r->bottom + YUV_CELL_HEIGHT - 1) / YUV_CELL_HEIGHT;
++		UINT64 overlap = 0;
++		for (UINT32 y = r->top / YUV_CELL_HEIGHT; y < bottom; y++)
++		{
++			UINT64* row = &cells[y * context->cellWords];
++			for (size_t w = firstWord; w <= lastWord; w++)
++			{
++				UINT64 mask = UINT64_MAX;
++				if (w == firstWord)
++					mask &= firstMask;
++				if (w == lastWord)
++					mask &= lastMask;
++				overlap |= row[w] & mask;
++				row[w] |= mask;
++			}
++		}
++		if (overlap != 0)
++			return FALSE;
++	}
++	return TRUE;
++}
++
++void yuv444_region_subtract(YUV_CONTEXT* WINPR_RESTRICT context, YUV_REGION region,
++                            YUV_REGION other)
++{
++	WINPR_ASSERT(context);
++
++	const size_t count = context->cellWords * context->cellRows;
++	for (size_t x = 0; x < count; x++)
++		context->cells[region][x] &= ~context->cells[other][x];
++}
++
++/* The first cell from position on that is set, or clear, or the end of the row */
++WINPR_ATTR_NODISCARD
++static UINT32 yuv_find_cell(const UINT64* row, UINT32 position, UINT32 end, BOOL set)
++{
++	while (position < end)
++	{
++		const UINT64 word = (set ? row[position / 64] : ~row[position / 64]) >> (position % 64);
++		if (word != 0)
++		{
++			UINT32 zeros = 0;
++			UINT64 rest = word;
++			for (UINT32 step = 32; step > 0; step /= 2)
++			{
++				if ((rest & ((1ull << step) - 1)) == 0)
++				{
++					rest >>= step;
++					zeros += step;
++				}
++			}
++			return MIN(position + zeros, end);
++		}
++		position += 64 - position % 64;
++	}
++	return end;
++}
++
++/* Add the cells of run down to row bottom, in pieces that end at multiples of YUV_PIECE_HEIGHT */
++WINPR_ATTR_NODISCARD
++static BOOL yuv_add_pieces(YUV_CONTEXT* context, const YUV_RUN* run, UINT32 bottom)
++{
++	WINPR_ASSERT(context);
++	WINPR_ASSERT(run);
++
++	const UINT32 end = MIN(bottom * YUV_CELL_HEIGHT, context->height);
++	UINT32 top = run->top * YUV_CELL_HEIGHT;
++	while (top < end)
++	{
++		if (context->pieceCount == context->pieceCapacity)
++		{
++			const size_t capacity = MAX(256, context->pieceCapacity * 2);
++			RECTANGLE_16* pieces = realloc(context->pieces, capacity * sizeof(RECTANGLE_16));
++			if (!pieces)
++				return FALSE;
++			context->pieces = pieces;
++			context->pieceCapacity = capacity;
++		}
++		const UINT32 next = MIN((top / YUV_PIECE_HEIGHT + 1) * YUV_PIECE_HEIGHT, end);
++		RECTANGLE_16* piece = &context->pieces[context->pieceCount++];
++		piece->left = (UINT16)(run->left * YUV_CELL_WIDTH);
++		piece->right = (UINT16)MIN(run->right * YUV_CELL_WIDTH, context->width);
++		piece->top = (UINT16)top;
++		piece->bottom = (UINT16)next;
++		top = next;
++	}
++	return TRUE;
++}
++
++/* Cover the cells of a region with few rectangles: the runs of set cells in a row, each extended
++ * downwards as long as the same run is there */
++WINPR_ATTR_NODISCARD
++static BOOL yuv_cover_region(YUV_CONTEXT* context, const UINT64* cells)
++{
++	WINPR_ASSERT(context);
++	WINPR_ASSERT(cells);
++
++	size_t openCount = 0;
++	YUV_RUN* open = context->runs[0];
++	YUV_RUN* current = context->runs[1];
++	const UINT64* above = nullptr;
++	context->pieceCount = 0;
++	for (UINT32 y = 0; y <= context->cellRows; y++)
++	{
++		const UINT64* row = (y < context->cellRows) ? &cells[y * context->cellWords] : nullptr;
++		if (row && above && (memcmp(row, above, context->cellWords * sizeof(UINT64)) == 0))
++			continue;
++		above = row;
++
++		size_t count = 0;
++		size_t old = 0;
++		UINT32 left = row ? yuv_find_cell(row, 0, context->cellColumns, TRUE) : context->cellColumns;
++		while (left < context->cellColumns)
++		{
++			const UINT32 right = yuv_find_cell(row, left, context->cellColumns, FALSE);
++			for (; (old < openCount) && (open[old].left < left); old++)
++			{
++				if (!yuv_add_pieces(context, &open[old], y))
++					return FALSE;
++			}
++			YUV_RUN run = { left, right, y };
++			if ((old < openCount) && (open[old].left == left))
++			{
++				if (open[old].right == right)
++					run.top = open[old].top;
++				else if (!yuv_add_pieces(context, &open[old], y))
++					return FALSE;
++				old++;
++			}
++			current[count++] = run;
++			left = yuv_find_cell(row, right, context->cellColumns, TRUE);
++		}
++		for (; old < openCount; old++)
++		{
++			if (!yuv_add_pieces(context, &open[old], y))
++				return FALSE;
++		}
++
++		YUV_RUN* swap = open;
++		open = current;
++		current = swap;
++		openCount = count;
++	}
++	return TRUE;
++}
++
++WINPR_ATTR_NODISCARD
++static BOOL yuv_process_piece(const YUV_CONTEXT* context, const YUV_REGION_JOB* job,
++                              const RECTANGLE_16* piece)
++{
++	primitives_t* prims = primitives_get();
++	const YUV_MERGE* merge = job->merge;
++	const YUV_RGB* rgb = job->rgb;
++
++	if (merge)
++	{
++		/* see yuv444_combine_work_callback */
++		const UINT32 width = MIN((context->width + 31u) / 32 * 32, merge->strides[0]);
++		const UINT32 height = (context->height + 15u) / 16 * 16;
++		BYTE* yuv[3] = { job->yuv[0], job->yuv[1], job->yuv[2] };
++		pstatus_t rc = 0;
++		if (merge->nv12)
++		{
++			const BYTE* planes[2] = { merge->planes[0], merge->planes[1] };
++			rc = prims->NV12CombineToYUV444((avc444_frame_type)merge->type, planes, merge->strides,
++			                                width, height, yuv, job->yuvStride, piece);
++		}
++		else
++		{
++			const BYTE* planes[3] = { merge->planes[0], merge->planes[1], merge->planes[2] };
++			rc = prims->YUV420CombineToYUV444((avc444_frame_type)merge->type, planes,
++			                                  merge->strides, width, height, yuv, job->yuvStride,
++			                                  piece);
++		}
++		if (rc != PRIMITIVES_SUCCESS)
++			return FALSE;
++	}
++	if (!rgb)
++		return TRUE;
++	const BYTE* yuv[3] = { job->yuv[0], job->yuv[1], job->yuv[2] };
++	return avc444_yuv_to_rgb(yuv, job->yuvStride, piece, rgb->stride, rgb->data, rgb->format);
++}
++
++static void yuv_process_shares(YUV_CONTEXT* context)
++{
++	YUV_REGION_JOB* job = &context->job;
++	while (TRUE)
++	{
++		const LONG share = InterlockedIncrement(&job->next) - 1;
++		if ((share < 0) || ((size_t)share >= job->shares))
++			return;
++		for (UINT32 x = context->shares[share]; x < context->shares[share + 1]; x++)
++		{
++			if (!yuv_process_piece(context, job, &context->pieces[x]))
++			{
++				const LONG previous = InterlockedExchange(&job->failed, 1);
++				WINPR_UNUSED(previous);
++			}
++		}
++	}
++}
++
++void CALLBACK yuv_region_work_callback(PTP_CALLBACK_INSTANCE instance, void* context, PTP_WORK work)
++{
++	WINPR_UNUSED(instance);
++	WINPR_UNUSED(work);
++	YUV_CONTEXT* yuv = context;
++	WINPR_ASSERT(yuv);
++	yuv_process_shares(yuv);
++	const LONG helping = InterlockedDecrement(&yuv->job.helping);
++	WINPR_ASSERT(helping >= 0);
++	WINPR_UNUSED(helping);
++}
++
++BOOL yuv444_region_process(YUV_CONTEXT* WINPR_RESTRICT context, YUV_REGION region,
++                           const YUV_MERGE* merge, BYTE* const yuv[3], const UINT32 yuvStride[3],
++                           const YUV_RGB* rgb)
++{
++	WINPR_ASSERT(context);
++	WINPR_ASSERT(yuv);
++	WINPR_ASSERT(yuvStride);
++
++	if (!yuv_cover_region(context, context->cells[region]))
++		return FALSE;
++
++	size_t area = 0;
++	for (size_t x = 0; x < context->pieceCount; x++)
++		area += rect_area(&context->pieces[x]);
++	freerdp_perf_add(FREERDP_PERF_CONVERT_PIECES, context->pieceCount);
++	freerdp_perf_add(FREERDP_PERF_CONVERT_PIXELS, area);
++	if (area == 0)
++		return TRUE;
++
++	/* Four shares for each thread: enough to even out threads that start late or run slower. */
++	const BOOL help = (context->helperCount > 0) && (area >= YUV_HELP_AREA) &&
++	                  !(primitives_flags(primitives_get()) & PRIM_FLAGS_HAVE_EXTGPU);
++	const size_t threads = help ? context->helperCount + 1ull : 1;
++	const size_t target = help ? MAX(area / (4 * threads), YUV_HELP_AREA / 4) : area;
++	const size_t most = area / target + 3;
++	if (context->shareCapacity < most)
++	{
++		UINT32* shares = realloc(context->shares, most * sizeof(UINT32));
++		if (!shares)
++			return FALSE;
++		context->shares = shares;
++		context->shareCapacity = most;
++	}
++	size_t count = 0;
++	size_t taken = target;
++	for (size_t x = 0; x < context->pieceCount; x++)
++	{
++		if (taken >= target)
++		{
++			context->shares[count++] = (UINT32)x;
++			taken = 0;
++		}
++		taken += rect_area(&context->pieces[x]);
++	}
++	context->shares[count] = (UINT32)context->pieceCount;
++
++	YUV_REGION_JOB* job = &context->job;
++	job->merge = merge;
++	job->rgb = rgb;
++	for (size_t x = 0; x < 3; x++)
++		job->yuv[x] = yuv[x];
++	job->yuvStride = yuvStride;
++	job->shares = count;
++	job->next = 0;
++	job->failed = 0;
++
++	const size_t helpers = MIN(threads, count) - 1;
++	job->helping = (LONG)helpers;
++	for (size_t x = 0; x < helpers; x++)
++		SubmitThreadpoolWork(context->helpers[x]);
++	yuv_process_shares(context);
++	for (size_t x = 0; x < helpers; x++)
++		WaitForThreadpoolWorkCallbacks(context->helpers[x], FALSE);
++	/* That waits for all work of the pool, the counter says that ours is done. */
++	while (InterlockedCompareExchange(&job->helping, 0, 0) > 0)
++		Sleep(0);
++	return InterlockedCompareExchange(&job->failed, 0, 0) == 0;
++}
++
+ static void CALLBACK yuv420_encode_work_callback(PTP_CALLBACK_INSTANCE instance, void* context,
+                                                  PTP_WORK work)
+ {
+diff --git a/libfreerdp/codec/yuv_internal.h b/libfreerdp/codec/yuv_internal.h
+index d9b88da..367a1c6 100644
+--- a/libfreerdp/codec/yuv_internal.h
++++ b/libfreerdp/codec/yuv_internal.h
+@@ -42,4 +42,54 @@ FREERDP_LOCAL BOOL yuv444_context_to_rgb(YUV_CONTEXT* WINPR_RESTRICT context,
+                                          const RECTANGLE_16* WINPR_RESTRICT regionRects,
+                                          UINT32 numRegionRects);
+ 
++/* Region wise AVC444 decoding
++ *
++ * A server describes an update by rectangles, up to one for each 16x16 block that changed. Handling
++ * them one by one costs more than the pixels do. These functions collect them in a bitmap instead,
++ * which joins neighbours, and give the result in a few evenly sized shares to a few threads. Each
++ * share is merged and converted at once, while its samples are in the cache.
++ *
++ * The result is the same, byte for byte. Regions for which that would not hold (see
++ * yuv444_region_set) are refused: use yuv444_context_combine and yuv444_context_to_rgb then. */
++typedef enum
++{
++	YUV_REGION_LUMA,
++	YUV_REGION_CHROMA,
++	YUV_REGION_COUNT
++} YUV_REGION;
++
++/** @brief Merge a decoded picture of the given type into the 4:4:4 planes */
++typedef struct
++{
++	BYTE type;
++	BOOL nv12;
++	const BYTE* planes[3];
++	const UINT32* strides;
++} YUV_MERGE;
++
++/** @brief Convert the 4:4:4 planes to RGB */
++typedef struct
++{
++	DWORD format;
++	BYTE* data;
++	UINT32 stride;
++} YUV_RGB;
++
++/** @brief Make region the area of rects, for a picture of the given type.
++ *  @return FALSE if the rectangles overlap or their edges cut through samples that belong together */
++WINPR_ATTR_NODISCARD
++FREERDP_LOCAL BOOL yuv444_region_set(YUV_CONTEXT* WINPR_RESTRICT context, YUV_REGION region,
++                                     BYTE type, const RECTANGLE_16* WINPR_RESTRICT rects,
++                                     UINT32 numRects);
++
++/** @brief Take the area of other out of region */
++FREERDP_LOCAL void yuv444_region_subtract(YUV_CONTEXT* WINPR_RESTRICT context, YUV_REGION region,
++                                          YUV_REGION other);
++
++/** @brief Merge and convert the area of region, either may be left out */
++WINPR_ATTR_NODISCARD
++FREERDP_LOCAL BOOL yuv444_region_process(YUV_CONTEXT* WINPR_RESTRICT context, YUV_REGION region,
++                                         const YUV_MERGE* merge, BYTE* const yuv[3],
++                                         const UINT32 yuvStride[3], const YUV_RGB* rgb);
++
+ #endif /* FREERDP_LIB_CODEC_YUV_INTERNAL_H */
+diff --git a/libfreerdp/primitives/sse/prim_YUV_avx2.c b/libfreerdp/primitives/sse/prim_YUV_avx2.c
+index bcf551e..3e92d86 100644
+--- a/libfreerdp/primitives/sse/prim_YUV_avx2.c
++++ b/libfreerdp/primitives/sse/prim_YUV_avx2.c
+@@ -284,6 +284,29 @@ static inline void avx2_YUV444_BGRX_2x32px(BYTE* const dst[2], const BYTE* const
+ 	avx2_YUV444_BGRX_32px(&dst[1][4 * x], avx2_load(&y[1][x]), u1, v1);
+ }
+ 
++/* Even widths below 32, as of a single 16x16 block: the same steps on copies of the rows. Not many
++ * bytes, and still faster than a masked store. */
++static void avx2_YUV444_BGRX_narrow(BYTE* const dst[2], const BYTE* const y[2],
++                                    const BYTE* const u[2], const BYTE* const v[2], size_t width)
++{
++	BYTE planes[3][2][32] = WINPR_C_ARRAY_INIT;
++	BYTE rgb[2][128] = WINPR_C_ARRAY_INIT;
++	for (size_t i = 0; i < 2; i++)
++	{
++		memcpy(planes[0][i], y[i], width);
++		memcpy(planes[1][i], u[i], width);
++		memcpy(planes[2][i], v[i], width);
++		memcpy(rgb[i], dst[i], width * 4);
++	}
++	const BYTE* cy[2] = { planes[0][0], planes[0][1] };
++	const BYTE* cu[2] = { planes[1][0], planes[1][1] };
++	const BYTE* cv[2] = { planes[2][0], planes[2][1] };
++	BYTE* crgb[2] = { rgb[0], rgb[1] };
++	avx2_YUV444_BGRX_2x32px(crgb, cy, cu, cv, 0);
++	for (size_t i = 0; i < 2; i++)
++		memcpy(dst[i], rgb[i], width * 4);
++}
++
+ static pstatus_t avx2_YUV444ToRGB_8u_P3AC4R(const BYTE* WINPR_RESTRICT pSrc[3],
+                                             const UINT32 srcStep[3], BYTE* WINPR_RESTRICT pDst,
+                                             UINT32 dstStep, UINT32 DstFormat,
+@@ -292,7 +315,8 @@ static pstatus_t avx2_YUV444ToRGB_8u_P3AC4R(const BYTE* WINPR_RESTRICT pSrc[3],
+ 	const size_t width = roi->width;
+ 	const size_t height = roi->height;
+ 
+-	if (((DstFormat != PIXEL_FORMAT_BGRX32) && (DstFormat != PIXEL_FORMAT_BGRA32)) || (width < 32))
++	if (((DstFormat != PIXEL_FORMAT_BGRX32) && (DstFormat != PIXEL_FORMAT_BGRA32)) ||
++	    ((width < 32) && ((width % 2 != 0) || (height % 2 != 0))))
+ 		return narrow_YUV444ToRGB(pSrc, srcStep, pDst, dstStep, DstFormat, roi);
+ 
+ 	/* the blocks of two columns end here, an odd last column has no block */
+@@ -306,6 +330,12 @@ static pstatus_t avx2_YUV444ToRGB_8u_P3AC4R(const BYTE* WINPR_RESTRICT pSrc[3],
+ 		const BYTE* v[2] = { pSrc[2] + row * srcStep[2], pSrc[2] + (row + 1) * srcStep[2] };
+ 		BYTE* dst[2] = { pDst + row * dstStep, pDst + (row + 1) * dstStep };
+ 
++		if (width < 32)
++		{
++			avx2_YUV444_BGRX_narrow(dst, y, u, v, width);
++			continue;
++		}
++
+ 		size_t x = 0;
+ 		for (; x + 32 <= even; x += 32)
+ 			avx2_YUV444_BGRX_2x32px(dst, y, u, v, x);
+@@ -364,6 +394,56 @@ static inline void avx2_store_odd(BYTE* dst, __m256i odd)
+ 	avx2_store(&dst[32], _mm256_or_si256(d1, _mm256_permute2x128_si256(lo, hi, 0x31)));
+ }
+ 
++/* The same two for 8 samples */
++static inline void avx2_store_interleaved8(BYTE* dst, __m128i even, __m128i odd)
++{
++	_mm_storeu_si128((__m128i*)dst, _mm_unpacklo_epi8(even, odd));
++}
++
++static inline void avx2_store_odd8(BYTE* dst, __m128i odd)
++{
++	const __m128i old = _mm_loadu_si128((const __m128i*)dst);
++	const __m128i value = _mm_unpacklo_epi8(_mm_setzero_si128(), odd);
++	_mm_storeu_si128((__m128i*)dst, _mm_blendv_epi8(value, old, _mm_set1_epi16(0x00FF)));
++}
++
++static inline __m128i avx2_load8(const BYTE* p)
++{
++	return _mm_loadl_epi64((const __m128i*)p);
++}
++
++/* 8 samples of a plane from sample x on, every other byte if cs == 2. That reads the byte after the
++ * last sample too, so V, which starts at the second byte, is taken from the pairs instead. */
++static inline void avx2_load_uv8(const BYTE* pU, const BYTE* pV, size_t x, size_t cs,
++                                 __m128i* WINPR_RESTRICT u, __m128i* WINPR_RESTRICT v)
++{
++	if (cs == 2)
++	{
++		const __m128i pairs = _mm_loadu_si128((const __m128i*)&pU[2 * x]);
++		const __m128i low = _mm_set1_epi16(0x00FF);
++		*u = _mm_packus_epi16(_mm_and_si128(pairs, low), _mm_setzero_si128());
++		*v = _mm_packus_epi16(_mm_srli_epi16(pairs, 8), _mm_setzero_si128());
++	}
++	else
++	{
++		*u = avx2_load8(&pU[x]);
++		*v = avx2_load8(&pV[x]);
++	}
++}
++
++/* U0 V0 U1 V1 ... of 4 samples of each plane */
++static inline __m128i avx2_load_uv_pairs8(const BYTE* pU, const BYTE* pV, size_t x, size_t cs)
++{
++	if (cs == 2)
++		return avx2_load8(&pU[2 * x]);
++
++	INT32 u = 0;
++	INT32 v = 0;
++	memcpy(&u, &pU[x], sizeof(u));
++	memcpy(&v, &pV[x], sizeof(v));
++	return _mm_unpacklo_epi8(_mm_cvtsi32_si128(u), _mm_cvtsi32_si128(v));
++}
++
+ /* 32 samples of the U and of the V plane from sample x on. For NV12 (cs == 2) pU is the plane of
+  * U/V pairs and pV (== pU + 1) is not read. */
+ static inline void avx2_load_uv32(const BYTE* pU, const BYTE* pV, size_t x, size_t cs,
+@@ -427,6 +507,14 @@ static inline pstatus_t avx2_ChromaV1ToYUV444(const BYTE* WINPR_RESTRICT pSrc[3]
+ 			avx2_store_odd(&pU[2 * x], u);
+ 			avx2_store_odd(&pV[2 * x], v);
+ 		}
++		for (; x + 8 <= halfWidth; x += 8)
++		{
++			__m128i u = _mm_setzero_si128();
++			__m128i v = _mm_setzero_si128();
++			avx2_load_uv8(Ua, Va, x, cs, &u, &v);
++			avx2_store_odd8(&pU[2 * x], u);
++			avx2_store_odd8(&pV[2 * x], v);
++		}
+ 		for (; x < halfWidth; x++)
+ 		{
+ 			pU[2 * x + 1] = Ua[x * cs];
+@@ -476,6 +564,15 @@ avx2_ChromaV2ToYUV444(const BYTE* WINPR_RESTRICT pSrc[3], const UINT32 srcStep[3
+ 			avx2_store_interleaved(&pV1[2 * x], avx2_load_uv_pairs(uV, vV, x / 2, cs),
+ 			                       avx2_load(&yV1[x]));
+ 		}
++		for (; x + 8 <= halfWidth; x += 8)
++		{
++			avx2_store_odd8(&pU0[2 * x], avx2_load8(&yU0[x]));
++			avx2_store_odd8(&pV0[2 * x], avx2_load8(&yV0[x]));
++			avx2_store_interleaved8(&pU1[2 * x], avx2_load_uv_pairs8(uU, vU, x / 2, cs),
++			                        avx2_load8(&yU1[x]));
++			avx2_store_interleaved8(&pV1[2 * x], avx2_load_uv_pairs8(uV, vV, x / 2, cs),
++			                        avx2_load8(&yV1[x]));
++		}
+ 		for (; x < halfWidth; x++)
+ 		{
+ 			const BYTE* evenU = (x % 2 == 0) ? uU : vU;
+@@ -492,13 +589,13 @@ avx2_ChromaV2ToYUV444(const BYTE* WINPR_RESTRICT pSrc[3], const UINT32 srcStep[3
+ 	return PRIMITIVES_SUCCESS;
+ }
+ 
+-/* The macroblock aligned regions of a video take the wide path. The others keep the exact edge
+- * behaviour of the SSE4.1 version for odd sizes. */
+-static inline BOOL avx2_combine_wide(const RECTANGLE_16* WINPR_RESTRICT roi)
++/* Everything but odd sizes, for which the exact edge behaviour of the SSE4.1 version is kept. Its
++ * masked store is the slower the narrower the region. */
++static inline BOOL avx2_combine_even(const RECTANGLE_16* WINPR_RESTRICT roi)
+ {
+ 	const UINT32 width = roi->right - roi->left;
+ 	const UINT32 height = roi->bottom - roi->top;
+-	return (width >= 64) && (width % 4 == 0) && (height % 2 == 0);
++	return (width % 4 == 0) && (height % 2 == 0);
+ }
+ 
+ static pstatus_t avx2_YUV420CombineToYUV444(avc444_frame_type type,
+@@ -508,7 +605,7 @@ static pstatus_t avx2_YUV420CombineToYUV444(avc444_frame_type type,
+                                             const RECTANGLE_16* WINPR_RESTRICT roi)
+ {
+ 	if (pSrc && pSrc[0] && pSrc[1] && pSrc[2] && pDst && pDst[0] && pDst[1] && pDst[2] && roi &&
+-	    avx2_combine_wide(roi))
++	    avx2_combine_even(roi))
+ 	{
+ 		if (type == AVC444_CHROMAv1)
+ 			return avx2_ChromaV1ToYUV444(pSrc, srcStep, pDst, dstStep, roi, 1);
+@@ -526,7 +623,7 @@ static pstatus_t avx2_NV12CombineToYUV444(avc444_frame_type type,
+                                           const RECTANGLE_16* WINPR_RESTRICT roi)
+ {
+ 	if (pSrcNV12 && pSrcNV12[0] && pSrcNV12[1] && pDst && pDst[0] && pDst[1] && pDst[2] && roi &&
+-	    avx2_combine_wide(roi))
++	    avx2_combine_even(roi))
+ 	{
+ 		const BYTE* pSrc[3] = { pSrcNV12[0], pSrcNV12[1], pSrcNV12[1] + 1 };
+ 		const UINT32 srcStep[3] = { srcStepNV12[0], srcStepNV12[1], srcStepNV12[1] };
+diff --git a/libfreerdp/utils/perf_stats.c b/libfreerdp/utils/perf_stats.c
+index b3dac68..f90e501 100644
+--- a/libfreerdp/utils/perf_stats.c
++++ b/libfreerdp/utils/perf_stats.c
+@@ -55,6 +55,12 @@ typedef struct
+ static const PERF_NAME perf_names[FREERDP_PERF_COUNT] = {
+ 	[FREERDP_PERF_DECODE] = { "decode_ms", 1e-6 },
+ 	[FREERDP_PERF_CONVERT] = { "convert_ms", 1e-6 },
++	[FREERDP_PERF_CONVERT_RECTS] = { "convert_rects", 1.0 },
++	[FREERDP_PERF_CONVERT_PIECES] = { "convert_pieces", 1.0 },
++	[FREERDP_PERF_CONVERT_PIXELS] = { "convert_kpixels", 1e-3 },
++	[FREERDP_PERF_QUEUE_PDUS] = { "queue_pdus", 1.0 },
++	[FREERDP_PERF_QUEUE_BYTES] = { "queue_kbytes", 1e-3 },
++	[FREERDP_PERF_QUEUE_DELAY] = { "queue_delay_ms", 1e-6 },
+ 	[FREERDP_PERF_FRAME_INTERVAL] = { "frame_interval_ms", 1e-6 },
+ 	[FREERDP_PERF_COMMIT_WAIT] = { "commit_wait_ms", 1e-6 },
+ 	[FREERDP_PERF_COMMIT_COPY] = { "commit_copy_ms", 1e-6 },

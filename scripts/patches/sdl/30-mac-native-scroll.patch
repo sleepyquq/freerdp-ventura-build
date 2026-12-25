@@ -1,0 +1,161 @@
+diff --git a/include/SDL3/SDL_hints.h b/include/SDL3/SDL_hints.h
+index ecee3d3..1f851f5 100644
+--- a/include/SDL3/SDL_hints.h
++++ b/include/SDL3/SDL_hints.h
+@@ -2401,8 +2401,8 @@ extern "C" {
+  *
+  * The variable can be set to the following values:
+  *
+- * - "0": The mouse wheel events will have no momentum. (default)
+- * - "1": The mouse wheel events will have momentum.
++ * - "0": The mouse wheel events will have no momentum.
++ * - "1": The mouse wheel events will have momentum. (default)
+  *
+  * This hint needs to be set before SDL_Init().
+  *
+diff --git a/src/video/cocoa/NativeRDP_scroll.h b/src/video/cocoa/NativeRDP_scroll.h
+new file mode 100644
+index 0000000..ffda4af
+--- /dev/null
++++ b/src/video/cocoa/NativeRDP_scroll.h
+@@ -0,0 +1,64 @@
++/* What NSScrollView does with the precise scroll events of a trackpad and a remote desktop cannot:
++ * the directions of a gesture are told apart, and what is left of it can be stopped. The distances
++ * are not changed, macOS has applied its acceleration to them already. */
++#ifndef NativeRDP_scroll_h_
++#define NativeRDP_scroll_h_
++
++#include <math.h>
++#include <stdbool.h>
++
++typedef enum NativeRDPScrollAxis
++{
++    NATIVERDP_SCROLL_BOTH,
++    NATIVERDP_SCROLL_HORIZONTAL,
++    NATIVERDP_SCROLL_VERTICAL
++} NativeRDPScrollAxis;
++
++typedef struct NativeRDPScroll
++{
++    double time;       // of the last event, in seconds
++    double horizontal; // recent movement of the fingers
++    double vertical;
++    NativeRDPScrollAxis axis;
++    bool stopped; // the rest of the momentum is ignored
++} NativeRDPScroll;
++
++/* Fingers never move exactly along one axis. The smaller part of a mostly straight movement is left out,
++ * until it gets nearly as large as the other one. Momentum keeps the direction the fingers had.
++ * With a modifier held the remote application would zoom or go back in its history: momentum is not
++ * meant for that, and does not come back when the key is released. */
++static inline void NativeRDP_FilterScroll(NativeRDPScroll *scroll, double time, bool began, bool momentum,
++                                          bool modifier, double *dx, double *dy)
++{
++    const double elapsed = time - scroll->time;
++    if (began || elapsed < 0.0 || elapsed > 0.3) {
++        *scroll = (NativeRDPScroll){ 0 };
++    }
++
++    if (!momentum) {
++        const double decay = (scroll->time > 0.0) ? exp(-elapsed / 0.15) : 0.0;
++        scroll->horizontal = scroll->horizontal * decay + fabs(*dx);
++        scroll->vertical = scroll->vertical * decay + fabs(*dy);
++        scroll->stopped = false;
++
++        const double larger = fmax(scroll->horizontal, scroll->vertical);
++        const double smaller = fmin(scroll->horizontal, scroll->vertical);
++        if (larger > 0.0 && smaller <= larger * 0.5) {
++            scroll->axis = (scroll->vertical > scroll->horizontal) ? NATIVERDP_SCROLL_VERTICAL : NATIVERDP_SCROLL_HORIZONTAL;
++        } else if (smaller > larger * 0.8) {
++            scroll->axis = NATIVERDP_SCROLL_BOTH;
++        }
++    } else if (modifier) {
++        scroll->stopped = true;
++    }
++    scroll->time = time;
++
++    if (scroll->stopped || scroll->axis == NATIVERDP_SCROLL_VERTICAL) {
++        *dx = 0.0;
++    }
++    if (scroll->stopped || scroll->axis == NATIVERDP_SCROLL_HORIZONTAL) {
++        *dy = 0.0;
++    }
++}
++
++#endif // NativeRDP_scroll_h_
+diff --git a/src/video/cocoa/SDL_cocoaevents.m b/src/video/cocoa/SDL_cocoaevents.m
+index fd178b8..59db273 100644
+--- a/src/video/cocoa/SDL_cocoaevents.m
++++ b/src/video/cocoa/SDL_cocoaevents.m
+@@ -104,7 +104,7 @@ static void Cocoa_DispatchEvent(NSEvent *theEvent)
+ 
+ + (void)registerUserDefaults
+ {
+-    BOOL momentumScrollSupported = (BOOL)SDL_GetHintBoolean(SDL_HINT_MAC_SCROLL_MOMENTUM, false);
++    BOOL momentumScrollSupported = (BOOL)SDL_GetHintBoolean(SDL_HINT_MAC_SCROLL_MOMENTUM, true);
+ 
+     NSDictionary *appDefaults = [[NSDictionary alloc] initWithObjectsAndKeys:
+                                                           [NSNumber numberWithBool:momentumScrollSupported], @"AppleMomentumScrollSupported",
+diff --git a/src/video/cocoa/SDL_cocoamouse.m b/src/video/cocoa/SDL_cocoamouse.m
+index 71314db..ae32cd0 100644
+--- a/src/video/cocoa/SDL_cocoamouse.m
++++ b/src/video/cocoa/SDL_cocoamouse.m
+@@ -24,6 +24,7 @@
+ 
+ #include "SDL_cocoamouse.h"
+ #include "SDL_cocoavideo.h"
++#include "NativeRDP_scroll.h"
+ 
+ #include "../../events/SDL_mouse_c.h"
+ 
+@@ -539,6 +540,32 @@ void Cocoa_HandleMouseEvent(SDL_VideoDevice *_this, NSEvent *event)
+     SDL_SendMouseMotion(Cocoa_GetEventTimestamp([event timestamp]), mouse->focus, mouseID, true, deltaX, deltaY);
+ }
+ 
++/* With NATIVERDP_SCROLL_TRACE set to a file: the time, phase and distance of the first scroll events and
++ * the notches made of them. Nothing about the pointer, windows or keys. */
++static void Cocoa_TraceScroll(NSEvent *event, double x, double y)
++{
++    static FILE *file;
++    static int remaining = 4000;
++    static double total;
++
++    if (remaining == 4000) {
++        const char *path = SDL_GetHint("NATIVERDP_SCROLL_TRACE");
++        file = (path && *path == '/') ? fopen(path, "a") : NULL;
++        if (file) {
++            fprintf(file, "time phase momentum dx dy notches_x notches_y total_y\n");
++        }
++    }
++    if (!file || remaining == 0) {
++        remaining = SDL_min(remaining, 3999);
++        return;
++    }
++    remaining--;
++    total += y;
++    fprintf(file, "%.4f %u %u %.2f %.2f %.4f %.4f %.3f\n", [event timestamp], (unsigned int)[event phase],
++            (unsigned int)[event momentumPhase], [event scrollingDeltaX], [event scrollingDeltaY], x, y, total);
++    fflush(file);
++}
++
+ void Cocoa_HandleMouseWheel(SDL_Window *window, NSEvent *event)
+ {
+     SDL_MouseID mouseID = SDL_DEFAULT_MOUSE_ID;
+@@ -570,8 +597,15 @@ void Cocoa_HandleMouseWheel(SDL_Window *window, NSEvent *event)
+                 points_per_notch = parsed;
+             }
+         }
+-        x = -[event scrollingDeltaX] / points_per_notch;
+-        y = [event scrollingDeltaY] / points_per_notch;
++        static NativeRDPScroll scroll;
++        const NSEventModifierFlags modifiers = NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand;
++        double dx = [event scrollingDeltaX];
++        double dy = [event scrollingDeltaY];
++        NativeRDP_FilterScroll(&scroll, [event timestamp], ([event phase] & NSEventPhaseBegan) != 0,
++                               [event momentumPhase] != NSEventPhaseNone, ([event modifierFlags] & modifiers) != 0, &dx, &dy);
++        x = -dx / points_per_notch;
++        y = dy / points_per_notch;
++        Cocoa_TraceScroll(event, x, y);
+     } else {
+         if (x > 0) {
+             x = SDL_ceil(x);

@@ -2,6 +2,12 @@ name: FreeRDP macOS Ventura Intel
 
 on:
   workflow_dispatch:
+    inputs:
+      variant:
+        description: 'candidate: every patch. baseline: the deployed desktop snapshot with measurements only.'
+        type: choice
+        options: [candidate, baseline]
+        default: candidate
 
 permissions:
   contents: read
@@ -14,6 +20,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
       CMAKE_BUILD_PARALLEL_LEVEL: '4'
       FREERDP_COMMIT: 61927fa6a2a2176434cf9135bb70a0081da05e48
+      VARIANT: ${{ inputs.variant || 'candidate' }}
     steps:
       - uses: actions/checkout@v4
       - name: Prepare native build tools
@@ -26,6 +33,7 @@ jobs:
             command -v "$tool"
           done
       - name: Fetch pinned FreeRDP source and configure build
+        id: source
         run: |
           set -euo pipefail
           git init upstream
@@ -33,19 +41,48 @@ jobs:
           git -C upstream fetch --depth=1 origin "$FREERDP_COMMIT"
           git -C upstream checkout --detach FETCH_HEAD
           test "$(git -C upstream rev-parse HEAD)" = "$FREERDP_COMMIT"
-          git -C upstream apply ../scripts/frame-snapshot.patch
-          python3 scripts/prepare.py upstream/scripts/bundle-mac-os.sh
+          bash scripts/apply-patches.sh upstream "$VARIANT"
+          python3 scripts/prepare.py upstream/scripts/bundle-mac-os.sh "$VARIANT"
           bash -n upstream/scripts/bundle-mac-os.sh
-      - name: Build native client and dependencies
+          prefix="$PWD/upstream/build-macos/install/MacFreeRDP.app/Contents"
+          echo "PKG_CONFIG_LIBDIR=$prefix/lib/pkgconfig:$prefix/share/pkgconfig" >> "$GITHUB_ENV"
+          # The bundler builds the dependencies first. They only change with that part of it, the
+          # SDL patch or the compiler.
+          {
+            sed '/^if \[ \$BUILD_DEPS_ONLY -ne 0 \]/q' upstream/scripts/bundle-mac-os.sh
+            cat scripts/patches/sdl/*.patch scripts/collect-notices.sh
+            xcodebuild -version
+          } | shasum -a 256 | sed 's/ .*//; s/^/dependencies=macos-dependencies-/' >> "$GITHUB_OUTPUT"
+      - name: Restore the dependencies of an earlier build
+        id: dependencies
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            upstream/build-macos/install
+            upstream/build-macos/notices
+          key: ${{ steps.source.outputs.dependencies }}
+      - name: Build the dependencies
+        if: steps.dependencies.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          prefix="$PWD/upstream/build-macos/install/MacFreeRDP.app/Contents"
-          export PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig:$prefix/share/pkgconfig"
-          bash upstream/scripts/bundle-mac-os.sh --arch x86_64 --target 13.0
+          bash upstream/scripts/bundle-mac-os.sh --arch x86_64 --target 13.0 --build-deps-only
+          bash scripts/collect-notices.sh upstream/build-macos/notices upstream/build-macos/src/*
+      - name: Keep the dependencies for later builds
+        if: steps.dependencies.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            upstream/build-macos/install
+            upstream/build-macos/notices
+          key: ${{ steps.source.outputs.dependencies }}
+      - name: Build the client and test the patches
+        run: |
+          set -euo pipefail
+          bash upstream/scripts/bundle-mac-os.sh --arch x86_64 --target 13.0 --no-deps
       - name: Verify and package
         run: |
           set -euo pipefail
-          bash scripts/package.sh upstream dist
+          bash scripts/package.sh upstream dist "$VARIANT"
       - name: Build integrated deployment
         run: |
           set -euo pipefail
@@ -55,7 +92,7 @@ jobs:
           (cd awdl && sh check.sh ../awdl-event)
           bash -n deploy/install.sh
           bash -n scripts/rdp
-          bash deploy/package.sh dist/FreeRDP-3.35.0-macos13-x86_64.tar.gz NativeRDP awdl-event dist
+          bash deploy/package.sh "dist/FreeRDP-3.35.0-macos13-x86_64-$VARIANT.tar.gz" NativeRDP awdl-event dist
       - uses: actions/upload-artifact@v4
         with:
           name: NativeRDP-Ventura-deployment
@@ -66,7 +103,7 @@ jobs:
           retention-days: 30
       - uses: actions/upload-artifact@v4
         with:
-          name: FreeRDP-Ventura-x86_64
+          name: FreeRDP-Ventura-x86_64-${{ env.VARIANT }}
           path: dist/*
           if-no-files-found: error
           retention-days: 7

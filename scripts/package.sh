@@ -2,6 +2,8 @@
 set -euo pipefail
 upstream="$(cd "$1" && pwd)"
 dist="$2"
+variant="${3:-candidate}"
+archive="FreeRDP-3.35.0-macos13-x86_64-$variant.tar.gz"
 cache="$upstream/build-macos/build/freerdp/CMakeCache.txt"
 app="$upstream/build-macos/install/MacFreeRDP.app"
 test -f "$cache"
@@ -50,6 +52,20 @@ plutil -insert NSMicrophoneUsageDescription -string "Redirect your microphone to
 codesign --force --sign - "$stage/FreeRDP.app"
 codesign --verify --strict "$stage/FreeRDP.app"
 
+# Checks for the Mac that will use this, against the libraries shipped here
+frameworks="$stage/FreeRDP.app/Contents/Frameworks"
+build="$upstream/build-macos/build/freerdp"
+mkdir "$stage/verify"
+for name in sequence regions memory; do
+    cc -O2 -arch x86_64 -mmacosx-version-min=13.0 -Wno-deprecated-declarations "tests/avc444_$name.c" \
+        -I"$upstream/include" -I"$upstream/winpr/include" -I"$build/include" -I"$build/winpr/include" \
+        "$(ls "$frameworks"/libfreerdp3*.dylib | head -1)" "$(ls "$frameworks"/libwinpr3*.dylib | head -1)" \
+        -Wl,-rpath,@loader_path/../FreeRDP.app/Contents/Frameworks -o "$stage/verify/avc444_$name"
+    codesign --force --sign - "$stage/verify/avc444_$name"
+done
+cp tests/avc444_clip.bin tests/avc444_large.bin tests/avc444_expected.txt tests/verify-mac.sh "$stage/verify/"
+bash "$stage/verify/verify-mac.sh"
+
 "$client" /buildconfig > "$stage/buildconfig.txt" 2>&1
 grep -Ei 'WITH_RDPEUDP=(ON|TRUE|1)' "$stage/buildconfig.txt"
 grep -Ei 'WITH_APPLE_VIDEOTOOLBOX=(ON|TRUE|1)' "$stage/buildconfig.txt"
@@ -59,18 +75,14 @@ grep -q 'multitransport' "$stage/help.txt"
 grep -q 'rdpecam' "$stage/help.txt"
 cp "$cache" "$stage/cmake-cache.txt"
 
-mkdir -p "$stage/licenses"
-for source in "$upstream" "$upstream/build-macos/src/"*; do
-    test -d "$source" || continue
-    name="$(basename "$source")"
-    mkdir -p "$stage/licenses/$name"
-    find "$source" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'NOTICE*' \) -exec cp {} "$stage/licenses/$name/" \;
-    if git -C "$source" rev-parse HEAD >/dev/null 2>&1; then
-        printf '%s %s %s\n' "$name" "$(git -C "$source" remote get-url origin)" "$(git -C "$source" rev-parse HEAD)" >> "$stage/source-revisions.txt"
-    fi
-done
+# Those of the dependencies were collected when they were built
+bash scripts/collect-notices.sh "$stage" "$upstream"
+cp -R "$upstream/build-macos/notices/licenses/." "$stage/licenses/"
+cat "$upstream/build-macos/notices/source-revisions.txt" >> "$stage/source-revisions.txt"
 cat > "$stage/README.txt" <<EOF
-FreeRDP 3.35.0 SDL3 for Intel macOS 13+
+FreeRDP 3.35.0 SDL3 for Intel macOS 13+, $variant build
+FreeRDP and SDL are modified: source-revisions.txt has the original revisions, the patches are in
+https://github.com/${GITHUB_REPOSITORY:-sleepyquq/freerdp-ventura-build} at ${GITHUB_SHA:-an unknown commit}.
 Build settings: UDP multitransport and Apple VideoToolbox enabled.
 Client executable: FreeRDP.app/Contents/MacOS/$(basename "$client")
 Example: ./FreeRDP.app/Contents/MacOS/$(basename "$client") /v:HOST /f /size:2304x1440 /scale-desktop:160 /scale-device:100 /multitransport:udp
@@ -78,8 +90,8 @@ Use the native HiDPI display mode before starting. Actual Windows DPI and decode
 EOF
 cp scripts/native-rdp "$stage/native-rdp"
 chmod +x "$stage/native-rdp"
-tar -czf "$dist/FreeRDP-3.35.0-macos13-x86_64.tar.gz" -C "$stage" .
-(cd "$dist" && shasum -a 256 FreeRDP-3.35.0-macos13-x86_64.tar.gz > SHA256SUMS)
+tar -czf "$dist/$archive" -C "$stage" .
+(cd "$dist" && shasum -a 256 "$archive" > SHA256SUMS)
 mv "$stage/buildconfig.txt" "$dist/buildconfig.txt"
 mv "$stage/help.txt" "$dist/help.txt"
 mv "$stage/source-revisions.txt" "$dist/source-revisions.txt"

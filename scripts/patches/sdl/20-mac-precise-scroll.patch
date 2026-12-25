@@ -1,0 +1,28 @@
+diff --git a/src/video/cocoa/SDL_cocoamouse.m b/src/video/cocoa/SDL_cocoamouse.m
+--- a/src/video/cocoa/SDL_cocoamouse.m
++++ b/src/video/cocoa/SDL_cocoamouse.m
+@@ -556,6 +556,23 @@ void Cocoa_HandleMouseWheel(SDL_Window *window, NSEvent *event)
+     /* For discrete scroll events from conventional mice, always send a full tick.
+        For continuous scroll events from trackpads, send fractional deltas for smoother scrolling. */
+-    if (![event hasPreciseScrollingDeltas]) {
++    if ([event hasPreciseScrollingDeltas]) {
++        /* NativeRDP uses macOS display points for precise gestures. RDP consumes
++           notches; a typical Windows Chromium notch scrolls 100 logical pixels.
++           At 160% remote DPI on the 2x Retina display, that is 80 local points.
++           Use AppKit's precise delta instead of its legacy wheel delta. */
++        double points_per_notch = 80.0;
++        const char *setting = SDL_GetHint("NATIVERDP_SCROLL_POINTS_PER_NOTCH");
++        if (setting && *setting) {
++            char *end = NULL;
++            const double parsed = SDL_strtod(setting, &end);
++            if (end && end != setting && *end == '\0' &&
++                parsed >= 20.0 && parsed <= 400.0) {
++                points_per_notch = parsed;
++            }
++        }
++        x = -[event scrollingDeltaX] / points_per_notch;
++        y = [event scrollingDeltaY] / points_per_notch;
++    } else {
+         if (x > 0) {
+             x = SDL_ceil(x);
+         } else if (x < 0) {
