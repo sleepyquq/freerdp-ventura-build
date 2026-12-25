@@ -14,4 +14,27 @@ The executable name is recorded in the packaged README. Windows can quantize req
 
 The optional `scripts/native-rdp` launcher can be placed beside the extracted `FreeRDP.app`. Run `bash native-rdp --show` to verify the available display mode without changing it. Run `bash native-rdp HOST` to request 160% scaling, automatically switch to the native HiDPI display mode, and restore the previous mode when the client exits. Use `RDP_SCALE=150 bash native-rdp HOST` for a standard scale percentage.
 
+## Performance patches
+
+`scripts/apply-patches.sh` applies these to the pinned FreeRDP source, in order. They keep AVC444, the resolution and the scaling, and add no sound latency.
+
+| Patch | What it changes |
+|---|---|
+| `scripts/frame-snapshot.patch` | The UI only sees finished desktop updates. This is the baseline. |
+| `freerdp/10-perf-stats` | Optional timing summary, off by default. |
+| `freerdp/20-avc444-avx2` | AVX2 versions of the AVC444 merge and the YUV to RGB conversion. The SSE4.1 versions used slow non-temporal masked stores. The output is identical byte for byte. |
+| `freerdp/30-avc444-convert-once` | A frame with a luma and a chroma picture is converted to RGB once instead of twice. |
+| `freerdp/40-sdl-frame-exchange` | Two desktop copies, so the UI uploads and presents without blocking the decoder. Updates far apart are uploaded separately. A 1:1 window skips one full screen render pass. |
+| `freerdp/50-videotoolbox-nv12-option` | Experiment, off by default: `FREERDP_VT_NV12=1` takes the decoder's NV12 output without a conversion to I420. |
+| `freerdp/60-graphics-thread` | Pictures are decoded on their own thread. Before, sound packets waited behind them on the thread all dynamic channels share. |
+| `sdl/10-metal-staging-pool` | SDL's Metal renderer reuses the staging memory for texture updates. |
+
+Run the workflow with the variant `candidate` for all patches, or `baseline` for the snapshot with the timing summary only. The candidate build runs `tests/run.sh` first and publishes nothing if a test fails.
+
+To compare both on a Mac, set `FREERDP_PERF_STATS` to a file. Every 10 seconds the client appends counts and percentiles of the decoding, conversion, upload, present and sound times with the CPU usage of the process. It never writes addresses, accounts, pictures or sound.
+
+```sh
+open --env FREERDP_PERF_STATS="$HOME/Library/Logs/freerdp-perf.txt" /Applications/NativeRDP.app
+```
+
 Upstream: https://github.com/FreeRDP/FreeRDP
