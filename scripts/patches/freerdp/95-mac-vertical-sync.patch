@@ -1,0 +1,33 @@
+diff --git a/client/SDL/SDL3/sdl_freerdp.cpp b/client/SDL/SDL3/sdl_freerdp.cpp
+index 698fb7a..c8e2179 100644
+--- a/client/SDL/SDL3/sdl_freerdp.cpp
++++ b/client/SDL/SDL3/sdl_freerdp.cpp
+@@ -774,6 +774,14 @@ int main(int argc, char* argv[])
+ 	 * which then wins, so the result is ignored. */
+ 	std::ignore = SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_MENU_VISIBILITY, "1");
+ 
++#if defined(__APPLE__)
++	/* SDL's Metal renderer does not wait for the display by default. A new frame can then replace
++	 * the old one halfway down the screen, and what scrolls looks stretched for a moment. The
++	 * session does not wait for the presenting thread. SDL_RENDER_VSYNC=0 in the environment wins,
++	 * the result is ignored for that reason. */
++	std::ignore = SDL_SetHint(SDL_HINT_RENDER_VSYNC, "1");
++#endif
++
+ #if SDL_VERSION_ATLEAST(3, 5, 0)
+ 	if (freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode) &&
+ 	    !SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_ALLOW_LIBDECOR, "0"))
+diff --git a/client/SDL/SDL3/sdl_window.cpp b/client/SDL/SDL3/sdl_window.cpp
+index 21e489c..e121e56 100644
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -73,6 +73,9 @@ SdlWindow::SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect&
+ 	std::ignore = SDL_SyncWindow(_window);
+ 
+ 	_renderer = SDL_CreateRenderer(_window, nullptr);
++	int vsync = 0;
++	if (_renderer && SDL_GetRenderVSync(_renderer, &vsync))
++		SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Vertical sync: %s", vsync ? "on" : "off");
+ 
+ 	std::ignore = resizeToScale();
+ 

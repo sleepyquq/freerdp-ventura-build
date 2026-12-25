@@ -34,6 +34,7 @@ The optional `scripts/native-rdp` launcher can be placed beside the extracted `F
 | `freerdp/70-avc444-regions` | A server describes an update by up to thousands of rectangles, for example under scrolling text. They are joined first, then merged and converted in one pass by a few threads. Narrow blocks no longer use the slow masked stores. |
 | `freerdp/80-decoder-pool-and-queue-stats` | Objects the decoder autoreleases are freed after each picture. The statistics show the graphics queue and the pieces of each update, the log shows I420 or NV12. |
 | `freerdp/90-nv12-default-and-memory-stats` | NV12 is the default, `FREERDP_VT_NV12=0` goes back to I420. The statistics show the footprint and what malloc uses and holds. |
+| `freerdp/95-mac-vertical-sync` | New frames wait for the display on macOS. Before, they could replace the old one halfway down the screen, and images looked stretched while scrolling. `SDL_RENDER_VSYNC=0` turns it off. |
 | `sdl/10-metal-staging-pool` | SDL's Metal renderer places the texture updates of a frame in one of at most two reused staging buffers. |
 | `sdl/20-mac-precise-scroll` | On macOS, converts AppKit precise scroll deltas into fractional RDP notches. Discrete mouse wheels retain upstream behavior. |
 | `sdl/30-mac-native-scroll` | Turns on the momentum of macOS, which SDL turns off by default, keeps a mostly straight gesture on its axis, and stops the momentum when Control, Option or Command is pressed. |
