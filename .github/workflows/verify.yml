@@ -2,12 +2,35 @@ name: Verify patches
 on:
   push:
     branches: ['claude/**']
+    paths: ['scripts/**', 'tests/**', '.github/workflows/verify.yml']
+  pull_request:
+    paths: ['scripts/**', 'tests/**', '.github/workflows/verify.yml']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  probe:
+  metal:
+    name: SDL Metal uploads
     runs-on: macos-15-intel
-    timeout-minutes: 10
+    timeout-minutes: 25
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
     steps:
       - uses: actions/checkout@v4
-      - run: sysctl -n machdep.cpu.brand_string hw.ncpu; swiftc -O tests/probe.swift -o probe && ./probe
+      - name: Build SDL without and with the staging pool
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 -b release-3.2.28 https://github.com/libsdl-org/SDL.git plain
+          cp -R plain pooled
+          git -C pooled apply "$PWD/scripts/patches/sdl/10-metal-staging-pool.patch"
+          for name in plain pooled; do
+            cmake -GNinja -S "$name" -B "build-$name" -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF > /dev/null
+            cmake --build "build-$name" > "build-$name.log" 2>&1 || { tail -40 "build-$name.log"; exit 1; }
+            clang -O2 -Wall -I "$name/include" tests/metal_upload.c -L "build-$name" -lSDL3 -Wl,-rpath,"$PWD/build-$name" -o "upload-$name"
+          done
+      - name: Compare
+        run: |
+          set -euo pipefail
+          for round in 1 2 3; do
+            for name in plain pooled; do echo "$name"; ./"upload-$name"; done
+          done

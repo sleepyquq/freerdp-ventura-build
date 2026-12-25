@@ -1,0 +1,533 @@
+diff --git a/channels/rdpgfx/client/rdpgfx_main.c b/channels/rdpgfx/client/rdpgfx_main.c
+index ed1cc51..ece6d13 100644
+--- a/channels/rdpgfx/client/rdpgfx_main.c
++++ b/channels/rdpgfx/client/rdpgfx_main.c
+@@ -2890,7 +2890,7 @@ static UINT rdpgfx_recv_pdu(GENERIC_CHANNEL_CALLBACK* callback, wStream* data)
+  *
+  * @return 0 on success, otherwise a Win32 error code
+  */
+-static UINT rdpgfx_on_data_received(IWTSVirtualChannelCallback* pChannelCallback, wStream* data)
++static UINT rdpgfx_process_data(IWTSVirtualChannelCallback* pChannelCallback, wStream* data)
+ {
+ 	UINT32 DstSize = 0;
+ 	BYTE* pDstData = nullptr;
+@@ -2935,6 +2935,115 @@ static UINT rdpgfx_on_data_received(IWTSVirtualChannelCallback* pChannelCallback
+ 	return error;
+ }
+ 
++/* All dynamic channels share one thread. Decoding a picture takes many times longer than handing on
++ * any other PDU, so sound that arrived behind some pictures had to wait for all of them. Here the
++ * shared thread only queues the pictures. This thread processes them, one after the other in the
++ * order they came, and is the only one to do so while the channel is open. */
++static DWORD WINAPI rdpgfx_worker_thread(LPVOID arg)
++{
++	RDPGFX_PLUGIN* gfx = (RDPGFX_PLUGIN*)arg;
++	WINPR_ASSERT(gfx);
++
++	wMessage message = WINPR_C_ARRAY_INIT;
++	while (MessageQueue_Get(gfx->workerQueue, &message) > 0)
++	{
++		wStream* data = (wStream*)message.wParam;
++
++		/* After an error the channel is about to be closed. After a disconnect nobody waits for
++		 * the pictures still queued. */
++		if ((InterlockedCompareExchange(&gfx->workerError, 0, 0) == CHANNEL_RC_OK) &&
++		    !freerdp_shall_disconnect_context(gfx->rdpcontext))
++		{
++			const UINT error =
++			    rdpgfx_process_data((IWTSVirtualChannelCallback*)message.context, data);
++			if (error != CHANNEL_RC_OK)
++			{
++				const LONG previous = InterlockedExchange(&gfx->workerError, (LONG)error);
++				WINPR_ASSERT(previous == CHANNEL_RC_OK);
++				WINPR_UNUSED(previous);
++			}
++		}
++		Stream_Release(data);
++	}
++
++	ExitThread(0);
++	return 0;
++}
++
++/* Returns when everything queued is processed */
++static void rdpgfx_worker_stop(RDPGFX_PLUGIN* gfx)
++{
++	WINPR_ASSERT(gfx);
++
++	if (gfx->worker)
++	{
++		MessageQueue_PostQuit(gfx->workerQueue, 0);
++		(void)WaitForSingleObject(gfx->worker, INFINITE);
++		(void)CloseHandle(gfx->worker);
++		gfx->worker = nullptr;
++	}
++	MessageQueue_Free(gfx->workerQueue);
++	gfx->workerQueue = nullptr;
++	StreamPool_Free(gfx->workerPool);
++	gfx->workerPool = nullptr;
++}
++
++static BOOL rdpgfx_worker_start(RDPGFX_PLUGIN* gfx)
++{
++	WINPR_ASSERT(gfx);
++
++	rdpgfx_worker_stop(gfx);
++	gfx->workerError = CHANNEL_RC_OK;
++	if (freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_SynchronousDynamicChannels))
++		return TRUE;
++
++	gfx->workerQueue = MessageQueue_New(nullptr);
++	gfx->workerPool = StreamPool_New(TRUE, 65536);
++	if (gfx->workerQueue && gfx->workerPool)
++		gfx->worker = CreateThread(nullptr, 0, rdpgfx_worker_thread, gfx, 0, nullptr);
++	if (gfx->worker)
++		return TRUE;
++
++	WLog_Print(gfx->base.log, WLOG_ERROR, "failed to start the graphics thread");
++	rdpgfx_worker_stop(gfx);
++	return FALSE;
++}
++
++/**
++ * Function description
++ *
++ * @return 0 on success, otherwise a Win32 error code
++ */
++static UINT rdpgfx_on_data_received(IWTSVirtualChannelCallback* pChannelCallback, wStream* data)
++{
++	GENERIC_CHANNEL_CALLBACK* callback = (GENERIC_CHANNEL_CALLBACK*)pChannelCallback;
++	WINPR_ASSERT(callback);
++	RDPGFX_PLUGIN* gfx = (RDPGFX_PLUGIN*)callback->plugin;
++	WINPR_ASSERT(gfx);
++
++	if (!gfx->worker)
++		return rdpgfx_process_data(pChannelCallback, data);
++
++	/* returning an error closes the channel */
++	const LONG error = InterlockedCompareExchange(&gfx->workerError, 0, 0);
++	if (error != CHANNEL_RC_OK)
++		return (UINT)error;
++
++	const size_t length = Stream_GetRemainingLength(data);
++	wStream* copy = StreamPool_Take(gfx->workerPool, length);
++	if (!copy)
++		return CHANNEL_RC_NO_MEMORY;
++	Stream_Copy(data, copy, length);
++	Stream_SealLength(copy);
++	Stream_ResetPosition(copy);
++	if (!MessageQueue_Post(gfx->workerQueue, callback, 0, copy, nullptr))
++	{
++		Stream_Release(copy);
++		return ERROR_INTERNAL_ERROR;
++	}
++	return CHANNEL_RC_OK;
++}
++
+ /**
+  * Function description
+  *
+@@ -2967,6 +3076,9 @@ static UINT rdpgfx_on_open(IWTSVirtualChannelCallback* pChannelCallback)
+ 			ctx->decoderBackend[x] = nullptr;
+ 	}
+ 
++	if (!rdpgfx_worker_start(gfx))
++		return CHANNEL_RC_NO_MEMORY;
++
+ 	if (do_caps_advertise)
+ 		error = rdpgfx_send_supported_caps(callback);
+ 
+@@ -3012,6 +3124,7 @@ static UINT rdpgfx_on_close(IWTSVirtualChannelCallback* pChannelCallback)
+ 	RdpgfxClientContext* context = gfx->context;
+ 
+ 	WLog_Print(gfx->base.log, WLOG_DEBUG, "OnClose");
++	rdpgfx_worker_stop(gfx);
+ 	error = rdpgfx_save_persistent_cache(gfx);
+ 
+ 	if (error)
+@@ -3058,6 +3171,7 @@ static void terminate_plugin_cb(GENERIC_DYNVC_PLUGIN* base)
+ 	RdpgfxClientContext* context = gfx->context;
+ 
+ 	WLog_Print(gfx->base.log, WLOG_DEBUG, "Terminated");
++	rdpgfx_worker_stop(gfx);
+ 	rdpgfx_client_context_free(context);
+ }
+ 
+diff --git a/channels/rdpgfx/client/rdpgfx_main.h b/channels/rdpgfx/client/rdpgfx_main.h
+index c40f5c0..aeeaa4d 100644
+--- a/channels/rdpgfx/client/rdpgfx_main.h
++++ b/channels/rdpgfx/client/rdpgfx_main.h
+@@ -26,6 +26,8 @@
+ 
+ #include <winpr/wlog.h>
+ #include <winpr/collections.h>
++#include <winpr/interlocked.h>
++#include <winpr/stream.h>
+ 
+ #include <freerdp/client/channels.h>
+ #include <freerdp/client/rdpgfx.h>
+@@ -57,6 +59,13 @@ typedef struct
+ 	RdpgfxClientContext* context;
+ 	BOOL allowedCodecs[RDPGFX_CODECID_MAX + 1];
+ 	BOOL capsConfirmed;
++
++	/* The graphics PDUs of an open channel are processed by a thread of their own, see
++	 * rdpgfx_worker_thread. Without one (synchronous channels) worker stays unset. */
++	HANDLE worker;
++	wMessageQueue* workerQueue;
++	wStreamPool* workerPool;
++	LONG workerError; /* the first error, reported with the next PDU */
+ } RDPGFX_PLUGIN;
+ 
+ FREERDP_LOCAL UINT logSurfaceCommand(RDPGFX_PLUGIN* gfx, const RDPGFX_SURFACE_COMMAND* cmd);
+diff --git a/channels/rdpgfx/client/test/CMakeLists.txt b/channels/rdpgfx/client/test/CMakeLists.txt
+index f270ccc..7b9c061 100644
+--- a/channels/rdpgfx/client/test/CMakeLists.txt
++++ b/channels/rdpgfx/client/test/CMakeLists.txt
+@@ -2,3 +2,9 @@ set(FUZZER_NAME TestFuzzChannelRdpgfx)
+ 
+ include(AddFuzzerTest)
+ add_fuzzer_test(${FUZZER_NAME} "winpr freerdp freerdp-client")
++
++add_executable(TestRdpgfxWorker TestRdpgfxWorker.c)
++target_link_libraries(TestRdpgfxWorker PRIVATE winpr freerdp freerdp-client)
++set_target_properties(TestRdpgfxWorker PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
++add_test(NAME TestRdpgfxWorker COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestRdpgfxWorker)
++set_property(TARGET TestRdpgfxWorker PROPERTY FOLDER "FreeRDP/Channels/Test")
+diff --git a/channels/rdpgfx/client/test/TestRdpgfxWorker.c b/channels/rdpgfx/client/test/TestRdpgfxWorker.c
+new file mode 100644
+index 0000000..374180b
+--- /dev/null
++++ b/channels/rdpgfx/client/test/TestRdpgfxWorker.c
+@@ -0,0 +1,302 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * Tests that slow pictures do not block the thread all dynamic channels share
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include <stdio.h>
++#include <string.h>
++
++#include <winpr/crt.h>
++#include <winpr/interlocked.h>
++#include <winpr/stream.h>
++#include <winpr/synch.h>
++#include <winpr/sysinfo.h>
++#include <winpr/thread.h>
++
++#include <freerdp/addin.h>
++#include <freerdp/channels/rdpgfx.h>
++#include <freerdp/client.h>
++#include <freerdp/client/channels.h>
++#include <freerdp/client/rdpgfx.h>
++#include <freerdp/codec/zgfx.h>
++#include <freerdp/dvc.h>
++
++#define FRAMES 12
++#define FRAME_MS 25
++
++typedef struct
++{
++	IDRDYNVC_ENTRY_POINTS iface;
++	rdpContext* context;
++	IWTSPlugin* plugin;
++} test_entry_points;
++
++typedef struct
++{
++	IWTSVirtualChannelManager iface;
++	IWTSListener listener;
++	IWTSListenerCallback* listenerCallback;
++} test_channel_manager;
++
++static struct
++{
++	UINT32 frames[FRAMES * 2];
++	LONG frameCount;
++	UINT32 acks[FRAMES * 2];
++	LONG ackCount;
++	UINT32 failAt;
++	DWORD thread;
++} result;
++
++#define EXPECT(cond, ...)                          \
++	do                                             \
++	{                                              \
++		if (!(cond))                               \
++		{                                          \
++			(void)fprintf(stderr, "FAIL: ");       \
++			(void)fprintf(stderr, __VA_ARGS__);    \
++			(void)fprintf(stderr, " [%s]\n", #cond); \
++			return FALSE;                          \
++		}                                          \
++	} while (0)
++
++static UINT test_register_plugin(IDRDYNVC_ENTRY_POINTS* pEntryPoints,
++                                 WINPR_ATTR_UNUSED const char* name, IWTSPlugin* pPlugin)
++{
++	((test_entry_points*)pEntryPoints)->plugin = pPlugin;
++	return CHANNEL_RC_OK;
++}
++
++static IWTSPlugin* test_get_plugin(WINPR_ATTR_UNUSED IDRDYNVC_ENTRY_POINTS* pEntryPoints,
++                                   WINPR_ATTR_UNUSED const char* name)
++{
++	return nullptr;
++}
++
++static const ADDIN_ARGV* test_get_plugin_data(WINPR_ATTR_UNUSED IDRDYNVC_ENTRY_POINTS* pEntryPoints)
++{
++	return nullptr;
++}
++
++static rdpSettings* test_get_rdp_settings(IDRDYNVC_ENTRY_POINTS* pEntryPoints)
++{
++	return ((test_entry_points*)pEntryPoints)->context->settings;
++}
++
++static rdpContext* test_get_rdp_context(IDRDYNVC_ENTRY_POINTS* pEntryPoints)
++{
++	return ((test_entry_points*)pEntryPoints)->context;
++}
++
++static UINT test_create_listener(IWTSVirtualChannelManager* pChannelMgr,
++                                 WINPR_ATTR_UNUSED const char* pszChannelName,
++                                 WINPR_ATTR_UNUSED ULONG ulFlags,
++                                 IWTSListenerCallback* pListenerCallback, IWTSListener** ppListener)
++{
++	test_channel_manager* mgr = (test_channel_manager*)pChannelMgr;
++	mgr->listenerCallback = pListenerCallback;
++	if (ppListener)
++		*ppListener = &mgr->listener;
++	return CHANNEL_RC_OK;
++}
++
++static UINT test_destroy_listener(WINPR_ATTR_UNUSED IWTSVirtualChannelManager* pChannelMgr,
++                                  WINPR_ATTR_UNUSED IWTSListener* pListener)
++{
++	return CHANNEL_RC_OK;
++}
++
++/* the frame acknowledgements the client sends */
++static UINT test_channel_write(WINPR_ATTR_UNUSED IWTSVirtualChannel* pChannel, ULONG cbSize,
++                               const BYTE* pBuffer, WINPR_ATTR_UNUSED void* pReserved)
++{
++	if ((cbSize >= 16) && (pBuffer[0] == RDPGFX_CMDID_FRAMEACKNOWLEDGE) && (pBuffer[1] == 0))
++	{
++		const LONG x = InterlockedIncrement(&result.ackCount) - 1;
++		if (x < FRAMES * 2)
++			memcpy(&result.acks[x], &pBuffer[12], sizeof(UINT32));
++	}
++	return CHANNEL_RC_OK;
++}
++
++static UINT test_channel_close(WINPR_ATTR_UNUSED IWTSVirtualChannel* pChannel)
++{
++	return CHANNEL_RC_OK;
++}
++
++static UINT test_end_frame(WINPR_ATTR_UNUSED RdpgfxClientContext* context,
++                           const RDPGFX_END_FRAME_PDU* endFrame)
++{
++	Sleep(FRAME_MS);
++	result.thread = GetCurrentThreadId();
++	const LONG x = InterlockedIncrement(&result.frameCount) - 1;
++	if (x < FRAMES * 2)
++		result.frames[x] = endFrame->frameId;
++	return (endFrame->frameId == result.failAt) ? ERROR_INTERNAL_ERROR : CHANNEL_RC_OK;
++}
++
++static UINT send_pdu(IWTSVirtualChannelCallback* callback, UINT16 cmd, const UINT32* body,
++                     size_t count)
++{
++	BYTE raw[64] = WINPR_C_ARRAY_INIT;
++	wStream buffer = WINPR_C_ARRAY_INIT;
++	wStream* s = Stream_StaticInit(&buffer, raw, sizeof(raw));
++	Stream_Write_UINT8(s, ZGFX_SEGMENTED_SINGLE);
++	Stream_Write_UINT8(s, ZGFX_PACKET_COMPR_TYPE_RDP8);
++	Stream_Write_UINT16(s, cmd);
++	Stream_Write_UINT16(s, 0);
++	Stream_Write_UINT32(s, (UINT32)(8 + 4 * count));
++	for (size_t x = 0; x < count; x++)
++		Stream_Write_UINT32(s, body[x]);
++	Stream_SealLength(s);
++	Stream_ResetPosition(s);
++	const UINT rc = callback->OnDataReceived(callback, s);
++	/* the caller owns its buffer again */
++	memset(raw, 0xEE, sizeof(raw));
++	return rc;
++}
++
++static UINT send_frame(IWTSVirtualChannelCallback* callback, UINT32 id)
++{
++	const UINT32 start[] = { 0, id };
++	const UINT rc = send_pdu(callback, RDPGFX_CMDID_STARTFRAME, start, ARRAYSIZE(start));
++	if (rc != CHANNEL_RC_OK)
++		return rc;
++	return send_pdu(callback, RDPGFX_CMDID_ENDFRAME, &id, 1);
++}
++
++static IWTSVirtualChannelCallback* open_channel(test_channel_manager* mgr,
++                                                IWTSVirtualChannel* channel)
++{
++	BOOL accept = TRUE;
++	IWTSVirtualChannelCallback* callback = nullptr;
++	memset(&result, 0, sizeof(result));
++	if (mgr->listenerCallback->OnNewChannelConnection(mgr->listenerCallback, channel, nullptr,
++	                                                  &accept, &callback) != CHANNEL_RC_OK)
++		return nullptr;
++	const UINT32 caps[] = { RDPGFX_CAPVERSION_8, 4, RDPGFX_CAPS_FLAG_SMALL_CACHE };
++	if ((callback->OnOpen(callback) != CHANNEL_RC_OK) ||
++	    (send_pdu(callback, RDPGFX_CMDID_CAPSCONFIRM, caps, ARRAYSIZE(caps)) != CHANNEL_RC_OK))
++		return nullptr;
++	return callback;
++}
++
++static BOOL test_channel(test_channel_manager* mgr, IWTSVirtualChannel* channel, BOOL async)
++{
++	IWTSVirtualChannelCallback* callback = open_channel(mgr, channel);
++	EXPECT(callback, "open the channel");
++
++	const UINT64 start = GetTickCount64();
++	for (UINT32 x = 1; x <= FRAMES; x++)
++		EXPECT(send_frame(callback, x) == CHANNEL_RC_OK, "send a frame");
++	const UINT64 taken = GetTickCount64() - start;
++	(void)printf("%s: %d frames of %d ms held the shared thread for %" PRIu64 " ms\n",
++	             async ? "worker" : "synchronous", FRAMES, FRAME_MS, taken);
++	if (async)
++		EXPECT(taken < FRAMES * FRAME_MS / 2, "the shared thread is free while pictures decode");
++	else
++		EXPECT(result.frameCount == FRAMES, "synchronous channels process at once");
++
++	/* everything received before the close is still shown and acknowledged, in order */
++	EXPECT(callback->OnClose(callback) == CHANNEL_RC_OK, "close");
++	EXPECT(result.frameCount == FRAMES, "every frame is processed");
++	EXPECT(result.ackCount == FRAMES, "every frame is acknowledged");
++	EXPECT((result.thread == GetCurrentThreadId()) != async, "the expected thread did it");
++	for (UINT32 x = 0; x < FRAMES; x++)
++		EXPECT((result.frames[x] == x + 1) && (result.acks[x] == x + 1), "the order is kept");
++	return TRUE;
++}
++
++static BOOL test_error(test_channel_manager* mgr, IWTSVirtualChannel* channel)
++{
++	IWTSVirtualChannelCallback* callback = open_channel(mgr, channel);
++	EXPECT(callback, "open the channel");
++	result.failAt = 3;
++
++	UINT rc = CHANNEL_RC_OK;
++	for (UINT32 x = 1; (x <= FRAMES) && (rc == CHANNEL_RC_OK); x++)
++		rc = send_frame(callback, x);
++	Sleep(5 * FRAME_MS);
++	if (rc == CHANNEL_RC_OK)
++		rc = send_frame(callback, FRAMES + 1);
++	EXPECT(rc == ERROR_INTERNAL_ERROR, "the error is reported, which closes the channel");
++	EXPECT(callback->OnClose(callback) == CHANNEL_RC_OK, "close");
++	EXPECT(result.frameCount == 3, "nothing is processed after an error");
++	return TRUE;
++}
++
++static BOOL test_disconnect(test_channel_manager* mgr, IWTSVirtualChannel* channel,
++                            rdpContext* context)
++{
++	IWTSVirtualChannelCallback* callback = open_channel(mgr, channel);
++	EXPECT(callback, "open the channel");
++	for (UINT32 x = 1; x <= FRAMES; x++)
++		EXPECT(send_frame(callback, x) == CHANNEL_RC_OK, "send a frame");
++	EXPECT(freerdp_abort_connect_context(context), "disconnect");
++	const UINT64 start = GetTickCount64();
++	EXPECT(callback->OnClose(callback) == CHANNEL_RC_OK, "close");
++	EXPECT(GetTickCount64() - start < 4 * FRAME_MS, "a disconnect does not wait for the backlog");
++	return TRUE;
++}
++
++static BOOL run(void)
++{
++	BOOL rc = FALSE;
++	RDP_CLIENT_ENTRY_POINTS entry = WINPR_C_ARRAY_INIT;
++	entry.Version = RDP_CLIENT_INTERFACE_VERSION;
++	entry.Size = sizeof(RDP_CLIENT_ENTRY_POINTS_V1);
++	entry.ContextSize = sizeof(rdpClientContext);
++	rdpContext* context = freerdp_client_context_new(&entry);
++	EXPECT(context, "create a context");
++
++	PDVC_PLUGIN_ENTRY pluginEntry = WINPR_FUNC_PTR_CAST(
++	    freerdp_channels_load_static_addin_entry(RDPGFX_CHANNEL_NAME, nullptr, nullptr,
++	                                             FREERDP_ADDIN_CHANNEL_DYNAMIC),
++	    PDVC_PLUGIN_ENTRY);
++	test_entry_points ep = WINPR_C_ARRAY_INIT;
++	ep.iface.RegisterPlugin = test_register_plugin;
++	ep.iface.GetPlugin = test_get_plugin;
++	ep.iface.GetPluginData = test_get_plugin_data;
++	ep.iface.GetRdpSettings = test_get_rdp_settings;
++	ep.iface.GetRdpContext = test_get_rdp_context;
++	ep.context = context;
++	EXPECT(pluginEntry && (pluginEntry(&ep.iface) == CHANNEL_RC_OK) && ep.plugin, "load");
++
++	test_channel_manager mgr = WINPR_C_ARRAY_INIT;
++	mgr.iface.CreateListener = test_create_listener;
++	mgr.iface.DestroyListener = test_destroy_listener;
++	IWTSVirtualChannel channel = WINPR_C_ARRAY_INIT;
++	channel.Write = test_channel_write;
++	channel.Close = test_channel_close;
++	EXPECT(ep.plugin->Initialize(ep.plugin, &mgr.iface) == CHANNEL_RC_OK, "initialize");
++	((RdpgfxClientContext*)ep.plugin->pInterface)->EndFrame = test_end_frame;
++
++	/* the same plugin is opened again after each close */
++	rc = test_channel(&mgr, &channel, TRUE) && test_error(&mgr, &channel) &&
++	     test_channel(&mgr, &channel, TRUE);
++	rc = rc &&
++	     freerdp_settings_set_bool(context->settings, FreeRDP_SynchronousDynamicChannels, TRUE) &&
++	     test_channel(&mgr, &channel, FALSE) &&
++	     freerdp_settings_set_bool(context->settings, FreeRDP_SynchronousDynamicChannels, FALSE);
++	rc = rc && test_disconnect(&mgr, &channel, context);
++	rc = (ep.plugin->Terminated(ep.plugin) == CHANNEL_RC_OK) && rc;
++	freerdp_client_context_free(context);
++	return rc;
++}
++
++int main(void)
++{
++	return run() ? 0 : 1;
++}
+diff --git a/channels/rdpsnd/client/rdpsnd_main.c b/channels/rdpsnd/client/rdpsnd_main.c
+index 7f1a9f3..b41475d 100644
+--- a/channels/rdpsnd/client/rdpsnd_main.c
++++ b/channels/rdpsnd/client/rdpsnd_main.c
+@@ -49,6 +49,11 @@
+ #include <freerdp/client/channels.h>
+ 
+ #include "rdpsnd_common.h"
++#if defined(__APPLE__)
++#include <pthread.h>
++#include <pthread/qos.h>
++#endif
++
+ #include <freerdp/utils/perf_stats.h>
+ 
+ #include "rdpsnd_main.h"
+@@ -1636,6 +1641,12 @@ static DWORD WINAPI play_thread(LPVOID arg)
+ 	if (!rdpsnd || !rdpsnd->queue)
+ 		return ERROR_INVALID_PARAMETER;
+ 
++#if defined(__APPLE__)
++	/* Little work, but heard at once when late: run it before the threads that convert pictures
++	 * when they keep all cores busy. */
++	(void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
++
+ 	while (TRUE)
+ 	{
+ 		int rc = -1;

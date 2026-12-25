@@ -1,0 +1,389 @@
+diff --git a/libfreerdp/primitives/sse/prim_YUV_avx2.c b/libfreerdp/primitives/sse/prim_YUV_avx2.c
+index 29456ba..bcf551e 100644
+--- a/libfreerdp/primitives/sse/prim_YUV_avx2.c
++++ b/libfreerdp/primitives/sse/prim_YUV_avx2.c
+@@ -175,6 +175,369 @@ static pstatus_t avx2_RGBToI444_8u(const BYTE* WINPR_RESTRICT pSrc, UINT32 SrcFo
+ 			return generic->RGBToI444_8u(pSrc, SrcFormat, srcStep, pDst, dstStep, roi);
+ 	}
+ }
++
++/* AVC444 decoding: the 4:4:4 planes to BGRX/BGRA, and the auxiliary picture into those planes.
++ *
++ * The SSE4.1 versions store through MASKMOVDQU, a non temporal store: it is slow by itself and
++ * drops the lines it writes from the cache, so the next reader of the picture misses as well.
++ * These read, merge and write ordinary cached memory instead. Every result matches the generic
++ * routines byte for byte, and the unused fourth byte of a pixel is preserved like there. */
++
++/* what this file replaces, for regions too small or too odd to be worth a wide step */
++static fn_YUV444ToRGB_8u_P3AC4R_t narrow_YUV444ToRGB = nullptr;
++static fn_YUV420CombineToYUV444_t narrow_YUV420CombineToYUV444 = nullptr;
++static fn_NV12CombineToYUV444_t narrow_NV12CombineToYUV444 = nullptr;
++
++static inline __m256i avx2_load(const BYTE* p)
++{
++	return _mm256_loadu_si256((const __m256i*)p);
++}
++
++static inline void avx2_store(BYTE* p, __m256i v)
++{
++	_mm256_storeu_si256((__m256i*)p, v);
++}
++
++/* 32 pixels of one row. With C = Y, D = U - 128 and E = V - 128:
++ *   R = (256 C + 403 E) >> 8          = C + (((E << 8) * 403) >> 16)
++ *   B = (256 C + 475 D) >> 8          = C + (((D << 8) * 475) >> 16)
++ *   G = (256 C - 48 D - 120 E) >> 8   = C + ((2688 - 6 U - 15 V) >> 5)
++ * which is exact and never leaves 16 bit. */
++static inline void avx2_YUV444_BGRX_32px(BYTE* WINPR_RESTRICT dst, __m256i y, __m256i u, __m256i v)
++{
++	const __m256i zero = _mm256_setzero_si256();
++	const __m256i bias = _mm256_set1_epi8((char)0x80);
++	const __m256i mulR = _mm256_set1_epi16(403);
++	const __m256i mulB = _mm256_set1_epi16(475);
++	const __m256i mulG = _mm256_set1_epi16((15 << 8) | 6);
++	const __m256i addG = _mm256_set1_epi16(2688);
++	const __m256i alpha = _mm256_set1_epi32((int)0xFF000000);
++
++	const __m256i ylo = _mm256_unpacklo_epi8(y, zero);
++	const __m256i yhi = _mm256_unpackhi_epi8(y, zero);
++	const __m256i d = _mm256_xor_si256(u, bias);
++	const __m256i e = _mm256_xor_si256(v, bias);
++
++	const __m256i rlo = _mm256_mulhi_epi16(_mm256_unpacklo_epi8(zero, e), mulR);
++	const __m256i rhi = _mm256_mulhi_epi16(_mm256_unpackhi_epi8(zero, e), mulR);
++	const __m256i r =
++	    _mm256_packus_epi16(_mm256_add_epi16(ylo, rlo), _mm256_add_epi16(yhi, rhi));
++
++	const __m256i blo = _mm256_mulhi_epi16(_mm256_unpacklo_epi8(zero, d), mulB);
++	const __m256i bhi = _mm256_mulhi_epi16(_mm256_unpackhi_epi8(zero, d), mulB);
++	const __m256i b =
++	    _mm256_packus_epi16(_mm256_add_epi16(ylo, blo), _mm256_add_epi16(yhi, bhi));
++
++	const __m256i slo = _mm256_maddubs_epi16(_mm256_unpacklo_epi8(u, v), mulG);
++	const __m256i shi = _mm256_maddubs_epi16(_mm256_unpackhi_epi8(u, v), mulG);
++	const __m256i glo = _mm256_srai_epi16(_mm256_sub_epi16(addG, slo), 5);
++	const __m256i ghi = _mm256_srai_epi16(_mm256_sub_epi16(addG, shi), 5);
++	const __m256i g =
++	    _mm256_packus_epi16(_mm256_add_epi16(ylo, glo), _mm256_add_epi16(yhi, ghi));
++
++	const __m256i bglo = _mm256_unpacklo_epi8(b, g);
++	const __m256i bghi = _mm256_unpackhi_epi8(b, g);
++	const __m256i rxlo = _mm256_unpacklo_epi8(r, zero);
++	const __m256i rxhi = _mm256_unpackhi_epi8(r, zero);
++
++	/* pixels 0-3 | 16-19, 4-7 | 20-23, 8-11 | 24-27, 12-15 | 28-31 */
++	const __m256i p0 = _mm256_unpacklo_epi16(bglo, rxlo);
++	const __m256i p1 = _mm256_unpackhi_epi16(bglo, rxlo);
++	const __m256i p2 = _mm256_unpacklo_epi16(bghi, rxhi);
++	const __m256i p3 = _mm256_unpackhi_epi16(bghi, rxhi);
++	const __m256i px[4] = { _mm256_permute2x128_si256(p0, p1, 0x20),
++		                    _mm256_permute2x128_si256(p2, p3, 0x20),
++		                    _mm256_permute2x128_si256(p0, p1, 0x31),
++		                    _mm256_permute2x128_si256(p2, p3, 0x31) };
++
++	for (size_t x = 0; x < 4; x++)
++	{
++		const __m256i old = _mm256_and_si256(avx2_load(&dst[32 * x]), alpha);
++		avx2_store(&dst[32 * x], _mm256_or_si256(px[x], old));
++	}
++}
++
++/* The chroma sample of the top left pixel of each 2x2 block was sent as the average of the block
++ * (see CONDITIONAL_CLIP): recover it from the other three, unless the difference is small. */
++static inline __m256i avx2_YUV444_filter(__m256i row0, __m256i row1)
++{
++	const __m256i low = _mm256_set1_epi16(0x00FF);
++	const __m256i even = _mm256_and_si256(row0, low);
++	const __m256i sum = _mm256_add_epi16(_mm256_maddubs_epi16(row1, _mm256_set1_epi8(1)),
++	                                     _mm256_srli_epi16(row0, 8));
++	const __m256i raw = _mm256_sub_epi16(_mm256_slli_epi16(even, 2), sum);
++	const __m256i avg = _mm256_min_epi16(_mm256_max_epi16(raw, _mm256_setzero_si256()), low);
++	const __m256i diff = _mm256_abs_epi16(_mm256_sub_epi16(avg, even));
++	const __m256i keep = _mm256_cmpgt_epi16(_mm256_set1_epi16(30), diff);
++	const __m256i use = _mm256_blendv_epi8(avg, even, keep);
++	return _mm256_or_si256(_mm256_andnot_si256(low, row0), use);
++}
++
++static inline void avx2_YUV444_BGRX_2x32px(BYTE* const dst[2], const BYTE* const y[2],
++                                           const BYTE* const u[2], const BYTE* const v[2], size_t x)
++{
++	const __m256i u1 = avx2_load(&u[1][x]);
++	const __m256i v1 = avx2_load(&v[1][x]);
++	const __m256i u0 = avx2_YUV444_filter(avx2_load(&u[0][x]), u1);
++	const __m256i v0 = avx2_YUV444_filter(avx2_load(&v[0][x]), v1);
++	avx2_YUV444_BGRX_32px(&dst[0][4 * x], avx2_load(&y[0][x]), u0, v0);
++	avx2_YUV444_BGRX_32px(&dst[1][4 * x], avx2_load(&y[1][x]), u1, v1);
++}
++
++static pstatus_t avx2_YUV444ToRGB_8u_P3AC4R(const BYTE* WINPR_RESTRICT pSrc[3],
++                                            const UINT32 srcStep[3], BYTE* WINPR_RESTRICT pDst,
++                                            UINT32 dstStep, UINT32 DstFormat,
++                                            const prim_size_t* WINPR_RESTRICT roi)
++{
++	const size_t width = roi->width;
++	const size_t height = roi->height;
++
++	if (((DstFormat != PIXEL_FORMAT_BGRX32) && (DstFormat != PIXEL_FORMAT_BGRA32)) || (width < 32))
++		return narrow_YUV444ToRGB(pSrc, srcStep, pDst, dstStep, DstFormat, roi);
++
++	/* the blocks of two columns end here, an odd last column has no block */
++	const size_t even = width - width % 2;
++
++	size_t row = 0;
++	for (; row + 1 < height; row += 2)
++	{
++		const BYTE* y[2] = { pSrc[0] + row * srcStep[0], pSrc[0] + (row + 1) * srcStep[0] };
++		const BYTE* u[2] = { pSrc[1] + row * srcStep[1], pSrc[1] + (row + 1) * srcStep[1] };
++		const BYTE* v[2] = { pSrc[2] + row * srcStep[2], pSrc[2] + (row + 1) * srcStep[2] };
++		BYTE* dst[2] = { pDst + row * dstStep, pDst + (row + 1) * dstStep };
++
++		size_t x = 0;
++		for (; x + 32 <= even; x += 32)
++			avx2_YUV444_BGRX_2x32px(dst, y, u, v, x);
++		/* the rest: once more over pixels already done, the source is unchanged */
++		if (x < even)
++			avx2_YUV444_BGRX_2x32px(dst, y, u, v, even - 32);
++		if (even < width)
++		{
++			for (size_t i = 0; i < 2; i++)
++				writeYUVPixel(&dst[i][4 * even], PIXEL_FORMAT_BGRX32, y[i][even], u[i][even],
++				              v[i][even], writePixelBGRX);
++		}
++	}
++
++	if (row < height)
++	{
++		const BYTE* y = pSrc[0] + row * srcStep[0];
++		const BYTE* u = pSrc[1] + row * srcStep[1];
++		const BYTE* v = pSrc[2] + row * srcStep[2];
++		BYTE* dst = pDst + row * dstStep;
++
++		size_t x = 0;
++		for (; x + 32 <= width; x += 32)
++			avx2_YUV444_BGRX_32px(&dst[4 * x], avx2_load(&y[x]), avx2_load(&u[x]),
++			                      avx2_load(&v[x]));
++		if (x < width)
++		{
++			x = width - 32;
++			avx2_YUV444_BGRX_32px(&dst[4 * x], avx2_load(&y[x]), avx2_load(&u[x]),
++			                      avx2_load(&v[x]));
++		}
++	}
++
++	return PRIMITIVES_SUCCESS;
++}
++
++/* dst[2x] = even[x], dst[2x + 1] = odd[x] for 32 samples each */
++static inline void avx2_store_interleaved(BYTE* dst, __m256i even, __m256i odd)
++{
++	const __m256i lo = _mm256_unpacklo_epi8(even, odd);
++	const __m256i hi = _mm256_unpackhi_epi8(even, odd);
++	avx2_store(dst, _mm256_permute2x128_si256(lo, hi, 0x20));
++	avx2_store(&dst[32], _mm256_permute2x128_si256(lo, hi, 0x31));
++}
++
++/* dst[2x + 1] = odd[x] for 32 samples, dst[2x] stays */
++static inline void avx2_store_odd(BYTE* dst, __m256i odd)
++{
++	const __m256i zero = _mm256_setzero_si256();
++	const __m256i low = _mm256_set1_epi16(0x00FF);
++	const __m256i lo = _mm256_unpacklo_epi8(zero, odd);
++	const __m256i hi = _mm256_unpackhi_epi8(zero, odd);
++	const __m256i d0 = _mm256_and_si256(avx2_load(dst), low);
++	const __m256i d1 = _mm256_and_si256(avx2_load(&dst[32]), low);
++	avx2_store(dst, _mm256_or_si256(d0, _mm256_permute2x128_si256(lo, hi, 0x20)));
++	avx2_store(&dst[32], _mm256_or_si256(d1, _mm256_permute2x128_si256(lo, hi, 0x31)));
++}
++
++/* 32 samples of the U and of the V plane from sample x on. For NV12 (cs == 2) pU is the plane of
++ * U/V pairs and pV (== pU + 1) is not read. */
++static inline void avx2_load_uv32(const BYTE* pU, const BYTE* pV, size_t x, size_t cs,
++                                  __m256i* WINPR_RESTRICT u, __m256i* WINPR_RESTRICT v)
++{
++	if (cs == 2)
++	{
++		const __m256i low = _mm256_set1_epi16(0x00FF);
++		const __m256i a = avx2_load(&pU[2 * x]);
++		const __m256i b = avx2_load(&pU[2 * x + 32]);
++		const __m256i us = _mm256_packus_epi16(_mm256_and_si256(a, low), _mm256_and_si256(b, low));
++		const __m256i vs = _mm256_packus_epi16(_mm256_srli_epi16(a, 8), _mm256_srli_epi16(b, 8));
++		*u = _mm256_permute4x64_epi64(us, 0xD8);
++		*v = _mm256_permute4x64_epi64(vs, 0xD8);
++	}
++	else
++	{
++		*u = avx2_load(&pU[x]);
++		*v = avx2_load(&pV[x]);
++	}
++}
++
++/* U0 V0 U1 V1 ... of 16 samples of each plane from sample x on: NV12 stores them that way */
++static inline __m256i avx2_load_uv_pairs(const BYTE* pU, const BYTE* pV, size_t x, size_t cs)
++{
++	if (cs == 2)
++		return avx2_load(&pU[2 * x]);
++
++	const __m128i u = _mm_loadu_si128((const __m128i*)&pU[x]);
++	const __m128i v = _mm_loadu_si128((const __m128i*)&pV[x]);
++	return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi8(u, v)),
++	                               _mm_unpackhi_epi8(u, v), 1);
++}
++
++static inline pstatus_t avx2_ChromaV1ToYUV444(const BYTE* WINPR_RESTRICT pSrc[3],
++                                              const UINT32 srcStep[3],
++                                              BYTE* WINPR_RESTRICT pDst[3], const UINT32 dstStep[3],
++                                              const RECTANGLE_16* WINPR_RESTRICT roi,
++                                              const size_t cs)
++{
++	const size_t halfWidth = (roi->right - roi->left) / 2;
++	const size_t halfHeight = (roi->bottom - roi->top) / 2;
++
++	/* B4 and B5 */
++	prim_ChromaV1ToYUV444_B4B5(pSrc[0], srcStep[0], pDst[1], dstStep[1], pDst[2], dstStep[2], roi);
++
++	/* B6 and B7: the odd columns of the even rows */
++	for (size_t y = 0; y < halfHeight; y++)
++	{
++		const BYTE* Ua = pSrc[1] + 1ULL * srcStep[1] * (roi->top / 2 + y) + roi->left / 2 * cs;
++		const BYTE* Va = pSrc[2] + 1ULL * srcStep[2] * (roi->top / 2 + y) + roi->left / 2 * cs;
++		BYTE* pU = pDst[1] + 1ULL * dstStep[1] * (roi->top + 2 * y) + roi->left;
++		BYTE* pV = pDst[2] + 1ULL * dstStep[2] * (roi->top + 2 * y) + roi->left;
++
++		size_t x = 0;
++		for (; x + 32 <= halfWidth; x += 32)
++		{
++			__m256i u = _mm256_setzero_si256();
++			__m256i v = _mm256_setzero_si256();
++			avx2_load_uv32(Ua, Va, x, cs, &u, &v);
++			avx2_store_odd(&pU[2 * x], u);
++			avx2_store_odd(&pV[2 * x], v);
++		}
++		for (; x < halfWidth; x++)
++		{
++			pU[2 * x + 1] = Ua[x * cs];
++			pV[2 * x + 1] = Va[x * cs];
++		}
++	}
++
++	return PRIMITIVES_SUCCESS;
++}
++
++static inline pstatus_t
++avx2_ChromaV2ToYUV444(const BYTE* WINPR_RESTRICT pSrc[3], const UINT32 srcStep[3],
++                      UINT32 nTotalWidth, BYTE* WINPR_RESTRICT pDst[3], const UINT32 dstStep[3],
++                      const RECTANGLE_16* WINPR_RESTRICT roi, const size_t cs)
++{
++	const size_t halfWidth = (roi->right - roi->left) / 2;
++	const size_t halfHeight = (roi->bottom - roi->top) / 2;
++
++	for (size_t y = 0; y < halfHeight; y++)
++	{
++		const size_t top = roi->top + 2 * y;
++
++		/* B4 and B5: the odd columns of every row */
++		const BYTE* yU0 = pSrc[0] + 1ULL * srcStep[0] * top + roi->left / 2;
++		const BYTE* yV0 = yU0 + nTotalWidth / 2;
++		const BYTE* yU1 = yU0 + srcStep[0];
++		const BYTE* yV1 = yV0 + srcStep[0];
++
++		/* B6 to B9: the even columns of the odd rows, first U then V in each row */
++		const BYTE* uU = pSrc[1] + 1ULL * srcStep[1] * (roi->top / 2 + y) + roi->left / 4 * cs;
++		const BYTE* vU = pSrc[2] + 1ULL * srcStep[2] * (roi->top / 2 + y) + roi->left / 4 * cs;
++		const BYTE* uV = uU + nTotalWidth / 4 * cs;
++		const BYTE* vV = vU + nTotalWidth / 4 * cs;
++
++		BYTE* pU0 = pDst[1] + 1ULL * dstStep[1] * top + roi->left;
++		BYTE* pV0 = pDst[2] + 1ULL * dstStep[2] * top + roi->left;
++		BYTE* pU1 = pU0 + dstStep[1];
++		BYTE* pV1 = pV0 + dstStep[2];
++
++		size_t x = 0;
++		for (; x + 32 <= halfWidth; x += 32)
++		{
++			avx2_store_odd(&pU0[2 * x], avx2_load(&yU0[x]));
++			avx2_store_odd(&pV0[2 * x], avx2_load(&yV0[x]));
++			avx2_store_interleaved(&pU1[2 * x], avx2_load_uv_pairs(uU, vU, x / 2, cs),
++			                       avx2_load(&yU1[x]));
++			avx2_store_interleaved(&pV1[2 * x], avx2_load_uv_pairs(uV, vV, x / 2, cs),
++			                       avx2_load(&yV1[x]));
++		}
++		for (; x < halfWidth; x++)
++		{
++			const BYTE* evenU = (x % 2 == 0) ? uU : vU;
++			const BYTE* evenV = (x % 2 == 0) ? uV : vV;
++			pU0[2 * x + 1] = yU0[x];
++			pV0[2 * x + 1] = yV0[x];
++			pU1[2 * x] = evenU[x / 2 * cs];
++			pV1[2 * x] = evenV[x / 2 * cs];
++			pU1[2 * x + 1] = yU1[x];
++			pV1[2 * x + 1] = yV1[x];
++		}
++	}
++
++	return PRIMITIVES_SUCCESS;
++}
++
++/* The macroblock aligned regions of a video take the wide path. The others keep the exact edge
++ * behaviour of the SSE4.1 version for odd sizes. */
++static inline BOOL avx2_combine_wide(const RECTANGLE_16* WINPR_RESTRICT roi)
++{
++	const UINT32 width = roi->right - roi->left;
++	const UINT32 height = roi->bottom - roi->top;
++	return (width >= 64) && (width % 4 == 0) && (height % 2 == 0);
++}
++
++static pstatus_t avx2_YUV420CombineToYUV444(avc444_frame_type type,
++                                            const BYTE* WINPR_RESTRICT pSrc[3],
++                                            const UINT32 srcStep[3], UINT32 nWidth, UINT32 nHeight,
++                                            BYTE* WINPR_RESTRICT pDst[3], const UINT32 dstStep[3],
++                                            const RECTANGLE_16* WINPR_RESTRICT roi)
++{
++	if (pSrc && pSrc[0] && pSrc[1] && pSrc[2] && pDst && pDst[0] && pDst[1] && pDst[2] && roi &&
++	    avx2_combine_wide(roi))
++	{
++		if (type == AVC444_CHROMAv1)
++			return avx2_ChromaV1ToYUV444(pSrc, srcStep, pDst, dstStep, roi, 1);
++		if (type == AVC444_CHROMAv2)
++			return avx2_ChromaV2ToYUV444(pSrc, srcStep, nWidth, pDst, dstStep, roi, 1);
++	}
++	return narrow_YUV420CombineToYUV444(type, pSrc, srcStep, nWidth, nHeight, pDst, dstStep, roi);
++}
++
++static pstatus_t avx2_NV12CombineToYUV444(avc444_frame_type type,
++                                          const BYTE* WINPR_RESTRICT pSrcNV12[2],
++                                          const UINT32 srcStepNV12[2], UINT32 nWidth,
++                                          UINT32 nHeight, BYTE* WINPR_RESTRICT pDst[3],
++                                          const UINT32 dstStep[3],
++                                          const RECTANGLE_16* WINPR_RESTRICT roi)
++{
++	if (pSrcNV12 && pSrcNV12[0] && pSrcNV12[1] && pDst && pDst[0] && pDst[1] && pDst[2] && roi &&
++	    avx2_combine_wide(roi))
++	{
++		const BYTE* pSrc[3] = { pSrcNV12[0], pSrcNV12[1], pSrcNV12[1] + 1 };
++		const UINT32 srcStep[3] = { srcStepNV12[0], srcStepNV12[1], srcStepNV12[1] };
++		if (type == AVC444_CHROMAv1)
++			return avx2_ChromaV1ToYUV444(pSrc, srcStep, pDst, dstStep, roi, 2);
++		if (type == AVC444_CHROMAv2)
++			return avx2_ChromaV2ToYUV444(pSrc, srcStep, nWidth, pDst, dstStep, roi, 2);
++	}
++	return narrow_NV12CombineToYUV444(type, pSrcNV12, srcStepNV12, nWidth, nHeight, pDst, dstStep,
++	                                  roi);
++}
+ #endif
+ 
+ void primitives_init_YUV_avx2_int(primitives_t* WINPR_RESTRICT prims)
+@@ -184,6 +547,14 @@ void primitives_init_YUV_avx2_int(primitives_t* WINPR_RESTRICT prims)
+ 
+ 	WLog_VRB(PRIM_TAG, "AVX2 optimizations");
+ 	prims->RGBToI444_8u = avx2_RGBToI444_8u;
++
++	/* the SSE4.1 version, or the generic one if the CPU has none */
++	narrow_YUV444ToRGB = prims->YUV444ToRGB_8u_P3AC4R;
++	narrow_YUV420CombineToYUV444 = prims->YUV420CombineToYUV444;
++	narrow_NV12CombineToYUV444 = prims->NV12CombineToYUV444;
++	prims->YUV444ToRGB_8u_P3AC4R = avx2_YUV444ToRGB_8u_P3AC4R;
++	prims->YUV420CombineToYUV444 = avx2_YUV420CombineToYUV444;
++	prims->NV12CombineToYUV444 = avx2_NV12CombineToYUV444;
+ #else
+ 	WLog_VRB(PRIM_TAG, "undefined WITH_SIMD or WITH_AVX2 or AVX2 intrinsics not available");
+ 	WINPR_UNUSED(prims);

@@ -1,0 +1,633 @@
+diff --git a/channels/rdpsnd/client/rdpsnd_main.c b/channels/rdpsnd/client/rdpsnd_main.c
+index e6758c7..7f1a9f3 100644
+--- a/channels/rdpsnd/client/rdpsnd_main.c
++++ b/channels/rdpsnd/client/rdpsnd_main.c
+@@ -49,6 +49,8 @@
+ #include <freerdp/client/channels.h>
+ 
+ #include "rdpsnd_common.h"
++#include <freerdp/utils/perf_stats.h>
++
+ #include "rdpsnd_main.h"
+ 
+ struct rdpsnd_plugin
+@@ -624,6 +626,10 @@ static BOOL rdpsnd_detect_overrun(rdpsndPlugin* rdpsnd, const AUDIO_FORMAT* form
+ 		WLog_Print(rdpsnd->log, WLOG_DEBUG, "%s Buffer underrun by %u ms",
+ 		           rdpsnd_is_dyn_str(rdpsnd->dynamic),
+ 		           (UINT)(now - rdpsnd->startPlayTime - totalDuration));
++		/* a pause is no gap */
++		if (now - rdpsnd->startPlayTime - totalDuration < 1000)
++			freerdp_perf_add(FREERDP_PERF_AUDIO_GAP,
++			                 1000000ull * (now - rdpsnd->startPlayTime - totalDuration));
+ 		rdpsnd->startPlayTime = now;
+ 		rdpsnd->totalPlaySize = size;
+ 		return FALSE;
+@@ -632,6 +638,8 @@ static BOOL rdpsnd_detect_overrun(rdpsndPlugin* rdpsnd, const AUDIO_FORMAT* form
+ 	{
+ 		/* Calculate remaining duration to be played */
+ 		remainingDuration = totalDuration - (now - rdpsnd->startPlayTime);
++		if (now - rdpsnd->startPlayTime <= totalDuration)
++			freerdp_perf_add(FREERDP_PERF_AUDIO_QUEUED, 1000000ull * remainingDuration);
+ 
+ 		/* Maximum allow duration calculation: at least RDPSND_OVERRUN_SLACK_MS
+ 		 * on top, so samples that arrive in a burst (a late one followed by
+@@ -642,6 +650,7 @@ static BOOL rdpsnd_detect_overrun(rdpsndPlugin* rdpsnd, const AUDIO_FORMAT* form
+ 		{
+ 			WLog_Print(rdpsnd->log, WLOG_DEBUG, "%s Buffer overrun pending %u ms dropping %u ms",
+ 			           rdpsnd_is_dyn_str(rdpsnd->dynamic), remainingDuration, duration);
++			freerdp_perf_add(FREERDP_PERF_AUDIO_DROPPED, 1000000ull * duration);
+ 			return TRUE;
+ 		}
+ 
+@@ -675,6 +684,7 @@ static UINT rdpsnd_treat_wave(rdpsndPlugin* rdpsnd, wStream* s, size_t size)
+ 	if (error)
+ 		return error;
+ 
++	freerdp_perf_interval(FREERDP_PERF_AUDIO_INTERVAL);
+ 	const BYTE* data = Stream_ConstPointer(s);
+ 	format = &rdpsnd->ClientFormats[rdpsnd->wCurrentFormatNo];
+ 	WLog_Print(rdpsnd->log, WLOG_DEBUG,
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index f79d93e..a383550 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -22,6 +22,8 @@
+ #include <cmath>
+ #include <cfloat>
+ 
++#include <freerdp/utils/perf_stats.h>
++
+ #include "sdl_context.hpp"
+ #include "sdl_config.hpp"
+ #include "sdl_channels.hpp"
+@@ -784,10 +786,14 @@ BOOL SdlContext::endPaint(rdpContext* context)
+ 
+ 	// EndPaint is still inside the FreeRDP update lock. Copy only finished
+ 	// pixels. One pending notification covers all updates until the UI draws.
++	freerdp_perf_interval(FREERDP_PERF_FRAME_INTERVAL);
++	const auto waitStart = freerdp_perf_now();
+ 	{
+ 		std::unique_lock guard(sdl->_critical);
++		freerdp_perf_since(FREERDP_PERF_COMMIT_WAIT, waitStart);
+ 		if (sdl->_committed)
+ 		{
++			const auto copyStart = freerdp_perf_now();
+ 			auto src = sdl->_primary.get();
+ 			auto dst = sdl->_committed.get();
+ 			const SDL_Rect bounds{ 0, 0, dst->w, dst->h };
+@@ -805,6 +811,7 @@ BOOL SdlContext::endPaint(rdpContext* context)
+ 					return FALSE;
+ 				sdl->_pendingDamage = merged;
+ 			}
++			freerdp_perf_since(FREERDP_PERF_COMMIT_COPY, copyStart);
+ 			if (notified || !sdl->_pendingDamage)
+ 				return TRUE;
+ 		}
+@@ -1085,7 +1092,9 @@ bool SdlContext::drawToWindow(SdlWindow& window, const std::vector<SDL_Rect>& re
+ 
+ 	auto size = window.rect();
+ 
++	const auto waitStart = freerdp_perf_now();
+ 	std::unique_lock lock(_critical);
++	freerdp_perf_since(FREERDP_PERF_UI_WAIT, waitStart);
+ 	auto surface = _committed ? _committed.get() : _primary.get();
+ 	// Resolve the damage and the pixels in the same critical section.
+ 	// A resize or exposure requests a complete redraw (empty rects).
+diff --git a/client/SDL/SDL3/sdl_freerdp.cpp b/client/SDL/SDL3/sdl_freerdp.cpp
+index f103958..698fb7a 100644
+--- a/client/SDL/SDL3/sdl_freerdp.cpp
++++ b/client/SDL/SDL3/sdl_freerdp.cpp
+@@ -63,6 +63,8 @@
+ #include <SDL3/SDL_oldnames.h>
+ #include <SDL3/SDL_video.h>
+ 
++#include <freerdp/utils/perf_stats.h>
++
+ #include <sdl_config.hpp>
+ 
+ #include "dialogs/sdl_connection_dialog_hider.hpp"
+@@ -158,15 +160,49 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 	std::ignore = sdl_push_quit();
+ }
+ 
++/* Times how long the main thread takes for each event, and writes the summary of all times */
++class PerfTimer
++{
++  public:
++	~PerfTimer()
++	{
++		idle();
++		freerdp_perf_report(TRUE);
++	}
++	/* the last event is done, look for another */
++	void next()
++	{
++		idle();
++		freerdp_perf_report(FALSE);
++		_start = freerdp_perf_now();
++	}
++	/* the last event is done, now wait */
++	void idle()
++	{
++		freerdp_perf_since(FREERDP_PERF_UI_BUSY, _start);
++		_start = 0;
++	}
++	/* there was no event */
++	void discard()
++	{
++		_start = 0;
++	}
++
++  private:
++	UINT64 _start = 0;
++};
++
+ [[nodiscard]] static int sdl_run(SdlContext* sdl)
+ {
+ 	int rc = -1;
+ 	WINPR_ASSERT(sdl);
+ 
++	PerfTimer perf;
+ 	try
+ 	{
+ 		while (!sdl->shallAbort())
+ 		{
++			perf.idle();
+ 			SDL_Event windowEvent = {};
+ 			bool pending = false;
+ 			while (!sdl->shallAbort() && (pending || SDL_WaitEventTimeout(nullptr, 1000)))
+@@ -180,6 +216,7 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 				/* Only poll standard SDL events and SDL_EVENT_USERS meant to create
+ 				 * dialogs. do not process the dialog return value events here.
+ 				 */
++				perf.next();
+ 				const int prc = SDL_PeepEvents(&windowEvent, 1, SDL_GETEVENT, SDL_EVENT_FIRST,
+ 				                               SDL_EVENT_USER_RETRY_DIALOG);
+ 				pending = (prc > 0);
+@@ -189,7 +226,10 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
+ 						continue;
+ 				}
+ 				if (prc == 0)
++				{
++					perf.discard();
+ 					continue;
++				}
+ 
+ 				WLog_Print(sdl->getWLog(), WLOG_TRACE, "got event %s [0x%08" PRIx32 "]",
+ 				           sdl::utils::toString(windowEvent.type).c_str(), windowEvent.type);
+diff --git a/client/SDL/SDL3/sdl_window.cpp b/client/SDL/SDL3/sdl_window.cpp
+index 27c831b..2c68e70 100644
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -25,6 +25,7 @@
+ #include "sdl_utils.hpp"
+ #include "sdl_overlay.hpp"
+ 
++#include <freerdp/utils/perf_stats.h>
+ #include <freerdp/utils/string.h>
+ 
+ SdlWindow::SdlWindow(SDL_DisplayID id, const std::string& title, const SDL_Rect& rect,
+@@ -657,7 +658,15 @@ bool SdlWindow::upload(SDL_Surface* surface, const SDL_Rect& srcRect)
+ 	const int bpp = details ? details->bytes_per_pixel : 4;
+ 	const auto* pixels = static_cast<const uint8_t*>(surface->pixels) +
+ 	                     (1ll * srcRect.y * surface->pitch) + (1ll * srcRect.x * bpp);
+-	if (!SDL_UpdateTexture(_gdiTexture, &srcRect, pixels, surface->pitch))
++	const auto start = freerdp_perf_now();
++	const bool updated = SDL_UpdateTexture(_gdiTexture, &srcRect, pixels, surface->pitch);
++	if (start != 0)
++	{
++		_uploadTime += freerdp_perf_now() - start;
++		_uploadPixels += 1ull * static_cast<unsigned>(srcRect.w) * static_cast<unsigned>(srcRect.h);
++		_uploadRects++;
++	}
++	if (!updated)
+ 	{
+ 		SDL_LogError(SDL_LOG_CATEGORY_RENDER, "SDL_UpdateTexture: %s", SDL_GetError());
+ 		return false;
+@@ -691,6 +700,17 @@ void SdlWindow::updateSurface(const SdlOverlay* overlay)
+ 	if (!_renderer)
+ 		return;
+ 
++	const auto start = freerdp_perf_now();
++	if (_uploadRects > 0)
++	{
++		freerdp_perf_add(FREERDP_PERF_UPLOAD, _uploadTime);
++		freerdp_perf_add(FREERDP_PERF_UPLOAD_PIXELS, _uploadPixels);
++		freerdp_perf_add(FREERDP_PERF_UPLOAD_RECTS, _uploadRects);
++		_uploadTime = 0;
++		_uploadPixels = 0;
++		_uploadRects = 0;
++	}
++
+ 	ensureRenderTarget();
+ 
+ 	/* Copy accumulated render target to screen and present */
+@@ -704,6 +724,8 @@ void SdlWindow::updateSurface(const SdlOverlay* overlay)
+ 		drawOverlay(*overlay);
+ 	if (!SDL_RenderPresent(_renderer))
+ 		return;
++	freerdp_perf_since(FREERDP_PERF_PRESENT, start);
++	freerdp_perf_interval(FREERDP_PERF_PRESENT_INTERVAL);
+ }
+ 
+ void SdlWindow::drawVideoOverlays()
+diff --git a/client/SDL/SDL3/sdl_window.hpp b/client/SDL/SDL3/sdl_window.hpp
+index 93ed862..632a7a5 100644
+--- a/client/SDL/SDL3/sdl_window.hpp
++++ b/client/SDL/SDL3/sdl_window.hpp
+@@ -174,4 +174,8 @@ class SdlWindow
+ 	Sint32 _offset_x = 0;
+ 	Sint32 _offset_y = 0;
+ 	rdpMonitor _monitor{};
++	/* since the last present, see freerdp/utils/perf_stats.h */
++	Uint64 _uploadTime = 0;
++	Uint64 _uploadPixels = 0;
++	Uint64 _uploadRects = 0;
+ };
+diff --git a/include/freerdp/utils/perf_stats.h b/include/freerdp/utils/perf_stats.h
+new file mode 100644
+index 0000000..8160515
+--- /dev/null
++++ b/include/freerdp/utils/perf_stats.h
+@@ -0,0 +1,76 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * Aggregated timing of the picture and sound path
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef FREERDP_UTILS_PERF_STATS_H
++#define FREERDP_UTILS_PERF_STATS_H
++
++#include <winpr/wtypes.h>
++#include <freerdp/api.h>
++
++#ifdef __cplusplus
++extern "C"
++{
++#endif
++
++	/** @brief What is measured. Times are in ns. */
++	typedef enum
++	{
++		FREERDP_PERF_DECODE,           /**< H.264 decoder, per picture */
++		FREERDP_PERF_CONVERT,          /**< AVC444 merge and RGB conversion, per frame */
++		FREERDP_PERF_FRAME_INTERVAL,   /**< between finished session updates */
++		FREERDP_PERF_COMMIT_WAIT,      /**< session waits for the UI's lock */
++		FREERDP_PERF_COMMIT_COPY,      /**< copy of the finished update */
++		FREERDP_PERF_UI_BUSY,          /**< main thread handles an event */
++		FREERDP_PERF_UI_WAIT,          /**< UI waits for the session's lock */
++		FREERDP_PERF_UPLOAD,           /**< texture upload, per presented frame */
++		FREERDP_PERF_UPLOAD_PIXELS,    /**< pixels uploaded, per presented frame */
++		FREERDP_PERF_UPLOAD_RECTS,     /**< rectangles uploaded, per presented frame */
++		FREERDP_PERF_PRESENT,          /**< draw and present */
++		FREERDP_PERF_PRESENT_INTERVAL, /**< between presented frames */
++		FREERDP_PERF_AUDIO_INTERVAL,   /**< between sound packets */
++		FREERDP_PERF_AUDIO_QUEUED,     /**< sound still to play when a packet arrives */
++		FREERDP_PERF_AUDIO_GAP,        /**< silence because a packet came too late */
++		FREERDP_PERF_AUDIO_DROPPED,    /**< sound dropped because too much was queued */
++		FREERDP_PERF_COUNT
++	} FREERDP_PERF_ID;
++
++	/** @brief The current time, or 0 if nothing is measured.
++	 *
++	 *  Off unless the environment variable FREERDP_PERF_STATS names a file. Recording takes no
++	 *  lock, does not allocate and does not write: freerdp_perf_report does that. The file only
++	 *  gets counts and times. */
++	WINPR_ATTR_NODISCARD FREERDP_API UINT64 freerdp_perf_now(void);
++
++	/** @brief Record a value. */
++	FREERDP_API void freerdp_perf_add(FREERDP_PERF_ID id, UINT64 value);
++
++	/** @brief Record the time since start, a result of freerdp_perf_now. */
++	FREERDP_API void freerdp_perf_since(FREERDP_PERF_ID id, UINT64 start);
++
++	/** @brief Record the time since the last call for id. A pause of a second or more is a still
++	 *  picture or silence and not recorded. */
++	FREERDP_API void freerdp_perf_interval(FREERDP_PERF_ID id);
++
++	/** @brief Append a summary to the file, at most every 10 seconds unless last is set.
++	 *  For one thread that may wait for the disk. */
++	FREERDP_API void freerdp_perf_report(BOOL last);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* FREERDP_UTILS_PERF_STATS_H */
+diff --git a/libfreerdp/codec/h264.c b/libfreerdp/codec/h264.c
+index 4aceecb..937d4b3 100644
+--- a/libfreerdp/codec/h264.c
++++ b/libfreerdp/codec/h264.c
+@@ -32,6 +32,7 @@
+ #include <freerdp/log.h>
+ #include <freerdp/codec/region.h>
+ #include <freerdp/codecs.h>
++#include <freerdp/utils/perf_stats.h>
+ 
+ #include "h264.h"
+ 
+@@ -252,7 +253,9 @@ static int log_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSi
+ 	WINPR_ASSERT(h264->subsystem);
+ 	WINPR_ASSERT(h264->subsystem->Decompress);
+ 
++	const UINT64 start = freerdp_perf_now();
+ 	const int status = h264->subsystem->Decompress(h264, pSrcData, SrcSize);
++	freerdp_perf_since(FREERDP_PERF_DECODE, start);
+ 	if (status < 0)
+ 	{
+ 		WLog_Print(h264->log, WLOG_WARN, "H264 decompress failed with %d", status);
+@@ -1337,6 +1340,7 @@ static BOOL avc444_process_rects(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
+                                  const RECTANGLE_16* rects, UINT32 nrRects, avc444_frame_type type,
+                                  BOOL* picture)
+ {
++	UINT64 start = 0;
+ 	const BYTE* pYUVData[3] = WINPR_C_ARRAY_INIT;
+ 	BYTE* pYUVDstData[3] = WINPR_C_ARRAY_INIT;
+ 	UINT32* piDstStride = h264->iYUV444Stride;
+@@ -1349,6 +1353,7 @@ static BOOL avc444_process_rects(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
+ 	if (status == 0)
+ 		return TRUE;
+ 
++	start = freerdp_perf_now();
+ 	pYUVData[0] = h264->pYUVData[0];
+ 	pYUVData[1] = h264->pYUVData[1];
+ 	pYUVData[2] = h264->pYUVData[2];
+@@ -1372,6 +1377,7 @@ static BOOL avc444_process_rects(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
+ 	                                nrRects))
+ 		return FALSE;
+ 
++	freerdp_perf_since(FREERDP_PERF_CONVERT, start);
+ 	*picture = TRUE;
+ 	return TRUE;
+ }
+diff --git a/libfreerdp/utils/CMakeLists.txt b/libfreerdp/utils/CMakeLists.txt
+index 97e5fb7..3826c32 100644
+--- a/libfreerdp/utils/CMakeLists.txt
++++ b/libfreerdp/utils/CMakeLists.txt
+@@ -26,6 +26,7 @@ set(${MODULE_PREFIX}_SRCS
+     cliprdr_utils.c
+     rdpdr_utils.c
+     pcap.c
++    perf_stats.c
+     profiler.c
+     warnings.c
+     ringbuffer.c
+diff --git a/libfreerdp/utils/perf_stats.c b/libfreerdp/utils/perf_stats.c
+new file mode 100644
+index 0000000..b3dac68
+--- /dev/null
++++ b/libfreerdp/utils/perf_stats.c
+@@ -0,0 +1,241 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * Aggregated timing of the picture and sound path
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include <freerdp/config.h>
++
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++#if !defined(_WIN32)
++#include <sys/resource.h>
++#endif
++
++#include <winpr/assert.h>
++#include <winpr/synch.h>
++#include <winpr/sysinfo.h>
++
++#include <freerdp/utils/perf_stats.h>
++
++#define PERF_REPORT_NS 10000000000ull
++#define PERF_IDLE_NS 1000000000ull
++
++/* 8 buckets per power of two: a percentile is at most an eighth too high */
++#define PERF_SUB_BITS 3
++#define PERF_BUCKETS ((64 - PERF_SUB_BITS + 1) << PERF_SUB_BITS)
++
++typedef struct
++{
++	atomic_uint bucket[PERF_BUCKETS];
++	atomic_ullong sum;
++	atomic_ullong max;
++	atomic_ullong last;
++} PERF_HISTOGRAM;
++
++typedef struct
++{
++	const char* name;
++	double scale; /* of the printed values */
++} PERF_NAME;
++
++static const PERF_NAME perf_names[FREERDP_PERF_COUNT] = {
++	[FREERDP_PERF_DECODE] = { "decode_ms", 1e-6 },
++	[FREERDP_PERF_CONVERT] = { "convert_ms", 1e-6 },
++	[FREERDP_PERF_FRAME_INTERVAL] = { "frame_interval_ms", 1e-6 },
++	[FREERDP_PERF_COMMIT_WAIT] = { "commit_wait_ms", 1e-6 },
++	[FREERDP_PERF_COMMIT_COPY] = { "commit_copy_ms", 1e-6 },
++	[FREERDP_PERF_UI_BUSY] = { "ui_busy_ms", 1e-6 },
++	[FREERDP_PERF_UI_WAIT] = { "ui_wait_ms", 1e-6 },
++	[FREERDP_PERF_UPLOAD] = { "upload_ms", 1e-6 },
++	[FREERDP_PERF_UPLOAD_PIXELS] = { "upload_kpixels", 1e-3 },
++	[FREERDP_PERF_UPLOAD_RECTS] = { "upload_rects", 1.0 },
++	[FREERDP_PERF_PRESENT] = { "present_ms", 1e-6 },
++	[FREERDP_PERF_PRESENT_INTERVAL] = { "present_interval_ms", 1e-6 },
++	[FREERDP_PERF_AUDIO_INTERVAL] = { "audio_interval_ms", 1e-6 },
++	[FREERDP_PERF_AUDIO_QUEUED] = { "audio_queued_ms", 1e-6 },
++	[FREERDP_PERF_AUDIO_GAP] = { "audio_gap_ms", 1e-6 },
++	[FREERDP_PERF_AUDIO_DROPPED] = { "audio_dropped_ms", 1e-6 }
++};
++
++static INIT_ONCE perf_once = INIT_ONCE_STATIC_INIT;
++static const char* perf_file = nullptr;
++static PERF_HISTOGRAM perf_data[FREERDP_PERF_COUNT];
++
++static BOOL CALLBACK perf_init(WINPR_ATTR_UNUSED PINIT_ONCE once, WINPR_ATTR_UNUSED PVOID param,
++                               WINPR_ATTR_UNUSED PVOID* context)
++{
++	const char* name = getenv("FREERDP_PERF_STATS");
++	if (name && (name[0] != '\0'))
++		perf_file = name;
++	return TRUE;
++}
++
++WINPR_ATTR_NODISCARD
++static BOOL perf_enabled(void)
++{
++	if (!InitOnceExecuteOnce(&perf_once, perf_init, nullptr, nullptr))
++		return FALSE;
++	return perf_file != nullptr;
++}
++
++WINPR_ATTR_NODISCARD
++static size_t perf_bucket(UINT64 value)
++{
++	size_t shift = 0;
++	while ((value >> shift) >= (2ull << PERF_SUB_BITS))
++		shift++;
++	/* below 2^(bits + 1) a bucket per value, then 2^bits per power of two */
++	return (shift << PERF_SUB_BITS) + (size_t)(value >> shift);
++}
++
++/* the largest value of a bucket */
++WINPR_ATTR_NODISCARD
++static UINT64 perf_bucket_value(size_t bucket)
++{
++	if (bucket < (2ull << PERF_SUB_BITS))
++		return bucket;
++	const size_t shift = (bucket >> PERF_SUB_BITS) - 1;
++	const UINT64 top = bucket - (shift << PERF_SUB_BITS);
++	return ((top + 1) << shift) - 1;
++}
++
++UINT64 freerdp_perf_now(void)
++{
++	return perf_enabled() ? winpr_GetTickCount64NS() : 0;
++}
++
++void freerdp_perf_add(FREERDP_PERF_ID id, UINT64 value)
++{
++	WINPR_ASSERT(id < FREERDP_PERF_COUNT);
++	if (!perf_enabled())
++		return;
++
++	PERF_HISTOGRAM* h = &perf_data[id];
++	atomic_fetch_add_explicit(&h->bucket[perf_bucket(value)], 1, memory_order_relaxed);
++	atomic_fetch_add_explicit(&h->sum, value, memory_order_relaxed);
++	unsigned long long max = atomic_load_explicit(&h->max, memory_order_relaxed);
++	while ((value > max) && !atomic_compare_exchange_weak_explicit(
++	                            &h->max, &max, value, memory_order_relaxed, memory_order_relaxed))
++	{
++	}
++}
++
++void freerdp_perf_since(FREERDP_PERF_ID id, UINT64 start)
++{
++	if (start != 0)
++		freerdp_perf_add(id, winpr_GetTickCount64NS() - start);
++}
++
++void freerdp_perf_interval(FREERDP_PERF_ID id)
++{
++	WINPR_ASSERT(id < FREERDP_PERF_COUNT);
++	const UINT64 now = freerdp_perf_now();
++	if (now == 0)
++		return;
++	const UINT64 last = atomic_exchange_explicit(&perf_data[id].last, now, memory_order_relaxed);
++	if ((last != 0) && (now > last) && (now - last < PERF_IDLE_NS))
++		freerdp_perf_add(id, now - last);
++}
++
++static void perf_print(FILE* file, FREERDP_PERF_ID id)
++{
++	unsigned count[PERF_BUCKETS];
++	UINT64 total = 0;
++	PERF_HISTOGRAM* h = &perf_data[id];
++	for (size_t x = 0; x < PERF_BUCKETS; x++)
++	{
++		count[x] = atomic_exchange_explicit(&h->bucket[x], 0, memory_order_relaxed);
++		total += count[x];
++	}
++	const UINT64 sum = atomic_exchange_explicit(&h->sum, 0, memory_order_relaxed);
++	const UINT64 max = atomic_exchange_explicit(&h->max, 0, memory_order_relaxed);
++	if (total == 0)
++		return;
++
++	const double scale = perf_names[id].scale;
++	(void)fprintf(file, "  %-20s n=%-6llu avg=%-8.2f", perf_names[id].name,
++	              (unsigned long long)total, scale * (double)sum / (double)total);
++	const unsigned percent[] = { 50, 95, 99 };
++	size_t bucket = 0;
++	UINT64 seen = count[0];
++	for (size_t x = 0; x < ARRAYSIZE(percent); x++)
++	{
++		const UINT64 rank = (total * percent[x] + 99) / 100;
++		while ((seen < rank) && (bucket + 1 < PERF_BUCKETS))
++			seen += count[++bucket];
++		UINT64 value = perf_bucket_value(bucket);
++		if (value > max)
++			value = max;
++		(void)fprintf(file, " p%u=%-8.2f", percent[x], scale * (double)value);
++	}
++	(void)fprintf(file, " max=%-8.2f sum=%.1f\n", scale * (double)max, scale * (double)sum);
++}
++
++/* CPU time of the process in seconds and its peak memory in MiB */
++static void perf_process(double* cpu, double* memory)
++{
++	*cpu = 0.0;
++	*memory = 0.0;
++#if !defined(_WIN32)
++	struct rusage usage = { 0 };
++	if (getrusage(RUSAGE_SELF, &usage) != 0)
++		return;
++	*cpu = (double)(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) +
++	       (double)(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6;
++#if defined(__APPLE__)
++	*memory = (double)usage.ru_maxrss / 1048576.0;
++#else
++	*memory = (double)usage.ru_maxrss / 1024.0;
++#endif
++#endif
++}
++
++void freerdp_perf_report(BOOL last)
++{
++	static UINT64 first = 0;
++	static UINT64 previous = 0;
++	static double previousCpu = 0.0;
++
++	const UINT64 now = freerdp_perf_now();
++	if (now == 0)
++		return;
++
++	double cpu = 0.0;
++	double memory = 0.0;
++	if (first == 0)
++	{
++		first = now;
++		previous = now;
++		perf_process(&previousCpu, &memory);
++		return;
++	}
++	if ((now == previous) || (!last && (now - previous < PERF_REPORT_NS)))
++		return;
++
++	FILE* file = fopen(perf_file, "a");
++	if (!file)
++		return;
++	perf_process(&cpu, &memory);
++	const double seconds = (double)(now - previous) / 1e9;
++	(void)fprintf(file, "t=%.1f s=%.1f cpu=%.1f%% peak_mib=%.0f\n", (double)(now - first) / 1e9,
++	              seconds, 100.0 * (cpu - previousCpu) / seconds, memory);
++	for (size_t x = 0; x < FREERDP_PERF_COUNT; x++)
++		perf_print(file, (FREERDP_PERF_ID)x);
++	(void)fclose(file);
++	previous = now;
++	previousCpu = cpu;
++}

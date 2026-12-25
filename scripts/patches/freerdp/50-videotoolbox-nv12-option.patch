@@ -1,0 +1,67 @@
+diff --git a/libfreerdp/codec/h264_videotoolbox.m b/libfreerdp/codec/h264_videotoolbox.m
+index 2907022..b1385ea 100644
+--- a/libfreerdp/codec/h264_videotoolbox.m
++++ b/libfreerdp/codec/h264_videotoolbox.m
+@@ -46,6 +46,7 @@ typedef struct
+ 	BOOL needsIdr;
+ 	UINT32 ppsId;
+ 	OSType pixelFormat;
++	BOOL nv12;
+ 	H264_VT_PARAMETER_SET sps[32];
+ 	H264_VT_PARAMETER_SET pps[256];
+ } H264_CONTEXT_VIDEOTOOLBOX;
+@@ -318,8 +319,11 @@ static BOOL videotoolbox_ensure_session(H264_CONTEXT *h264, UINT32 ppsId)
+ 	const BOOL fullRange =
+ 	    CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_FullRangeVideo) ==
+ 	    kCFBooleanTrue;
+-	const OSType pixelFormat = fullRange ? kCVPixelFormatType_420YpCbCr8PlanarFullRange
+-	                                     : kCVPixelFormatType_420YpCbCr8Planar;
++	const OSType planar = fullRange ? kCVPixelFormatType_420YpCbCr8PlanarFullRange
++	                                : kCVPixelFormatType_420YpCbCr8Planar;
++	const OSType biplanar = fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
++	                                  : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
++	const OSType pixelFormat = sys->nv12 ? biplanar : planar;
+ 	if (sys->session && (sys->pixelFormat == pixelFormat) &&
+ 	    VTDecompressionSessionCanAcceptFormatDescription(sys->session, format))
+ 	{
+@@ -401,11 +405,27 @@ static BOOL videotoolbox_map_image(H264_CONTEXT *h264)
+ 	const size_t height = CVPixelBufferGetHeight(image);
+ 	if ((width == 0) || (height == 0) || (width > UINT32_MAX) || (height > UINT32_MAX) ||
+ 	    (CVPixelBufferGetPixelFormatType(image) != sys->pixelFormat) ||
+-	    (CVPixelBufferGetPlaneCount(image) != 3))
++	    (CVPixelBufferGetPlaneCount(image) != (sys->nv12 ? 2 : 3)))
+ 		return FALSE;
+ 	if (CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
+ 		return FALSE;
+ 	sys->imageLocked = TRUE;
++	if (sys->nv12)
++	{
++		BYTE *luma = CVPixelBufferGetBaseAddressOfPlane(image, 0);
++		BYTE *chroma = CVPixelBufferGetBaseAddressOfPlane(image, 1);
++		const size_t lumaStride = CVPixelBufferGetBytesPerRowOfPlane(image, 0);
++		const size_t chromaStride = CVPixelBufferGetBytesPerRowOfPlane(image, 1);
++		if (!luma || !chroma || (lumaStride < width) || (lumaStride > UINT32_MAX) ||
++		    (chromaStride < (width + 1) / 2 * 2) || (chromaStride > UINT32_MAX) ||
++		    (CVPixelBufferGetHeightOfPlane(image, 0) < height) ||
++		    (CVPixelBufferGetHeightOfPlane(image, 1) < (height + 1) / 2))
++			return FALSE;
++		h264_set_decoded_nv12(h264, luma, (UINT32)lumaStride, chroma, (UINT32)chromaStride,
++		                      WINPR_ASSERTING_INT_CAST(UINT32, width),
++		                      WINPR_ASSERTING_INT_CAST(UINT32, height));
++		return TRUE;
++	}
+ 	/* The session decodes to planar 4:2:0 (videotoolbox_ensure_session): the planes are I420
+ 	 * and read in place until the next picture */
+ 	BYTE *planes[3] = WINPR_C_ARRAY_INIT;
+@@ -1189,6 +1209,11 @@ static BOOL videotoolbox_init(H264_CONTEXT *h264)
+ 	if (!sys)
+ 		return FALSE;
+ 	sys->needsIdr = TRUE;
++	/* The hardware decoder writes NV12. Taking that as it is saves VideoToolbox a conversion of
++	 * every picture to I420, but whether reading its memory directly is faster depends on the
++	 * machine: an experiment to measure with FREERDP_PERF_STATS. */
++	const char *nv12 = getenv("FREERDP_VT_NV12");
++	sys->nv12 = nv12 && (strcmp(nv12, "1") == 0);
+ 	h264->pSystemData = sys;
+ 	h264->hwAccel = FALSE;
+ 	/* The actual session is created lazily when the stream supplies SPS/PPS. */
