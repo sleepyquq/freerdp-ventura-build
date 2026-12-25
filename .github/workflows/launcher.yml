@@ -1,0 +1,22 @@
+name: Build optional native launcher
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  launcher:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile launcher for Ventura
+        run: |
+          swiftc -O -target x86_64-apple-macos13.0 scripts/NativeRDP.swift -o NativeRDP
+          test "$(lipo -archs NativeRDP)" = x86_64
+          shasum -a 256 NativeRDP > launcher.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NativeRDP
+          path: |
+            NativeRDP
+            launcher.sha256
+          retention-days: 7
