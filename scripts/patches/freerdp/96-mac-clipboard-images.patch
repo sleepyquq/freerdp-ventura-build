@@ -537,10 +537,10 @@ index 0000000..50644c2
 +}
 diff --git a/client/SDL/SDL3/test/TestSDLClipMac.mm b/client/SDL/SDL3/test/TestSDLClipMac.mm
 new file mode 100644
-index 0000000..2f880ed
+index 0000000..bb42ed5
 --- /dev/null
 +++ b/client/SDL/SDL3/test/TestSDLClipMac.mm
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,356 @@
 +/**
 + * FreeRDP: A Remote Desktop Protocol Implementation
 + * SDL Client: what Windows is offered and gets from the macOS clipboard
@@ -567,6 +567,7 @@ index 0000000..2f880ed
 +#include "../sdl_clip.hpp"
 +#include "../sdl_clip_image.hpp"
 +
++#include <freerdp/client.h>
 +#include <freerdp/utils/cliprdr_utils.h>
 +#include <winpr/string.h>
 +
@@ -864,7 +865,15 @@ index 0000000..2f880ed
 +		/* only read when data of the server is wanted, which this test does not do */
 +		alignas(16) static char unused[16] = {};
 +		sdlClip clip(reinterpret_cast<SdlContext*>(unused));
++		RDP_CLIENT_ENTRY_POINTS entry = {};
++		entry.Version = RDP_CLIENT_INTERFACE_VERSION;
++		entry.Size = sizeof(RDP_CLIENT_ENTRY_POINTS_V1);
++		entry.ContextSize = sizeof(rdpClientContext);
++		rdpContext* context = freerdp_client_context_new(&entry);
++		if (!expect(context != nullptr, "setup", "create a context"))
++			return EXIT_FAILURE;
 +		CliprdrClientContext ctx = {};
++		ctx.rdpcontext = context;
 +		ctx.ClientCapabilities = caps;
 +		ctx.ClientFormatList = formatList;
 +		ctx.ClientFormatDataResponse = dataResponse;
@@ -880,6 +889,7 @@ index 0000000..2f880ed
 +		pump(clip, s_lists, 0);
 +		rc = rc && run(clip, ctx);
 +		rc &= expect(clip.uninit(&ctx), "setup", "uninit");
++		freerdp_client_context_free(context);
 +		SDL_DestroyWindow(window);
 +		SDL_Quit();
 +		if (rc)
