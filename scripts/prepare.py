@@ -29,6 +29,11 @@ script = remove_block(script, r"^  meson setup --prefix=.*?^  ninja -C openh264 
 script = replace_once(script, "-DWITH_OPENH264=ON", "-DWITH_OPENH264=OFF")
 script = replace_once(script, "-DWITH_FDK_AAC=ON", "-DWITH_FDK_AAC=OFF")
 script = replace_once(script, "no-asm no-tests", "no-tests")
+script = replace_once(
+    script,
+    "cmake ninja autoconf automake aclocal autoheader glibtoolize lipo otool install_name_tool meson",
+    "cmake ninja perl pkg-config lipo otool install_name_tool",
+)
 flags = [
     "-DWITH_PLATFORM_SERVER=OFF",
     "-DWITH_SERVER=OFF",

@@ -13,8 +13,6 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
       CMAKE_BUILD_PARALLEL_LEVEL: '4'
-      HOMEBREW_NO_AUTO_UPDATE: '1'
-      HOMEBREW_NO_INSTALL_CLEANUP: '1'
       FREERDP_COMMIT: 61927fa6a2a2176434cf9135bb70a0081da05e48
     steps:
       - uses: actions/checkout@v4
@@ -24,13 +22,9 @@ jobs:
           test "$(uname -m)" = x86_64
           xcodebuild -version
           sw_vers
-          missing=()
-          for pair in ninja:ninja meson:meson autoconf:autoconf automake:automake glibtoolize:libtool pkg-config:pkgconf; do
-            tool="${pair%%:*}"
-            formula="${pair#*:}"
-            if ! command -v "$tool" >/dev/null; then missing+=("$formula"); fi
+          for tool in cmake ninja perl pkg-config lipo otool install_name_tool; do
+            command -v "$tool"
           done
-          if [ "${#missing[@]}" -gt 0 ]; then brew install --formula "${missing[@]}"; fi
       - name: Fetch pinned FreeRDP source and configure build
         run: |
           set -euo pipefail
