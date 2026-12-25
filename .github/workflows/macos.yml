@@ -1,0 +1,51 @@
+name: FreeRDP macOS Ventura Intel
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      CMAKE_BUILD_PARALLEL_LEVEL: '4'
+      FREERDP_COMMIT: 61927fa6a2a2176434cf9135bb70a0081da05e48
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare native build tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          xcodebuild -version
+          sw_vers
+          brew install --formula ninja meson autoconf automake libtool pkgconf
+      - name: Fetch pinned FreeRDP source and configure build
+        run: |
+          set -euo pipefail
+          git init upstream
+          git -C upstream remote add origin https://github.com/FreeRDP/FreeRDP.git
+          git -C upstream fetch --depth=1 origin "$FREERDP_COMMIT"
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = "$FREERDP_COMMIT"
+          python3 scripts/prepare.py upstream/scripts/bundle-mac-os.sh
+          bash -n upstream/scripts/bundle-mac-os.sh
+      - name: Build native client and dependencies
+        run: |
+          set -euo pipefail
+          prefix="$PWD/upstream/build-macos/install/MacFreeRDP.app/Contents"
+          export PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig:$prefix/share/pkgconfig"
+          bash upstream/scripts/bundle-mac-os.sh --arch x86_64 --target 13.0
+      - name: Verify and package
+        run: |
+          set -euo pipefail
+          bash scripts/package.sh upstream dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FreeRDP-Ventura-x86_64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
