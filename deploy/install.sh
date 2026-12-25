@@ -54,8 +54,9 @@ client="$app/Contents/Helpers/FreeRDP.app/Contents/MacOS/sdl-freerdp"
 test -x "$client"
 codesign --verify --deep --strict "$app/Contents/Helpers/FreeRDP.app"
 "$client" /buildconfig > "$stage/buildconfig.txt" 2>&1
-grep -Ei 'WITH_RDPEUDP=(ON|TRUE|1)' "$stage/buildconfig.txt"
-grep -Ei 'WITH_APPLE_VIDEOTOOLBOX=(ON|TRUE|1)' "$stage/buildconfig.txt"
+grep -Eiq 'WITH_RDPEUDP=(ON|TRUE|1)' "$stage/buildconfig.txt"
+grep -Eiq 'WITH_APPLE_VIDEOTOOLBOX=(ON|TRUE|1)' "$stage/buildconfig.txt"
+echo "FreeRDP UDP and VideoToolbox build options verified."
 install -m 0755 "$base/NativeRDP" "$app/Contents/MacOS/NativeRDP"
 plist="$app/Contents/Info.plist"
 cp "$base/Info.plist" "$plist"
@@ -115,7 +116,9 @@ if [[ ! -d /Applications/Tailscale.app ]]; then
     sudo installer -pkg "$pkg" -target /
 fi
 test -x /Applications/Tailscale.app/Contents/MacOS/Tailscale
-sudo install -d -o root -g wheel -m 0755 /usr/local/bin "$helpers" "$daemons"
+for directory in /usr/local/bin "$helpers" "$daemons"; do
+    if [[ ! -d "$directory" ]]; then sudo install -d -o root -g wheel -m 0755 "$directory"; fi
+done
 appcreated=true
 sudo ditto "$app" "$appdest"
 sudo chown -R root:wheel "$appdest"

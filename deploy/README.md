@@ -68,7 +68,7 @@ permission prompts.
 ## Verify and remove
 
 `rdp --check s` verifies the route for profile s after Tailscale login.
-Use the [AWDL checks and removal procedure](awdl/README.md) to verify the
+Use the AWDL checks and removal procedure in the packaged `awdl/README.md` to verify the
 event listener and health job. To remove NativeRDP, first disconnect, remove
 the AWDL services using that procedure, then remove
 `/Applications/NativeRDP.app` and `/usr/local/bin/rdp` as administrator.
