@@ -76,26 +76,52 @@ func record(_ stream: FileHandle, into file: FileHandle) {
 
 func run() throws {
     let app = Bundle.main
+    let arguments = CommandLine.arguments
+    let selected = arguments.firstIndex(of: "--profile")
+    let profile: [String: Any]
+    if let index = selected {
+        guard index + 1 < arguments.count,
+              let entries = app.object(forInfoDictionaryKey: "RDPProfiles") as? [String: [String: Any]],
+              let entry = entries[arguments[index + 1]] else {
+            throw LaunchError.reason("找不到指定的远程桌面配置。")
+        }
+        profile = entry
+    } else {
+        profile = app.infoDictionary ?? [:]
+    }
     guard app.bundleURL.resolvingSymlinksInPath().path == "/Applications/NativeRDP.app",
-          let host = app.object(forInfoDictionaryKey: "RDPHost") as? String,
-          let user = app.object(forInfoDictionaryKey: "RDPUser") as? String,
-          let domain = app.object(forInfoDictionaryKey: "RDPDomain") as? String,
-          let fingerprint = app.object(forInfoDictionaryKey: "RDPCertificate") as? String,
+          let host = profile["RDPHost"] as? String,
+          let user = profile["RDPUser"] as? String,
+          let fingerprint = profile["RDPCertificate"] as? String,
           fingerprint.count == 64, fingerprint.allSatisfy({ $0.isHexDigit }) else {
         throw LaunchError.reason("请核对应用安装路径和主机配置。")
     }
+    let domain = profile["RDPDomain"] as? String ?? ""
+    let account = domain.isEmpty ? user : domain + "\\" + user
     let client = app.bundleURL.appendingPathComponent("Contents/Helpers/FreeRDP.app/Contents/MacOS/sdl-freerdp")
     let process = Process()
     process.executableURL = client
     // Both addresses reach the same certificate-pinned PC. Keep its Keychain identity stable.
-    let lan = app.object(forInfoDictionaryKey: "RDPLocalAddress") as? String
-    let destination = NSEvent.modifierFlags.contains(.shift) ? host : (lan ?? host)
-    process.arguments = ["/v:" + destination, "/u:" + user, "/d:" + domain, "/from-stdin:force",
+    let lan = profile["RDPLocalAddress"] as? String
+    let usePrimary = selected == nil && NSEvent.modifierFlags.contains(.shift)
+    let destination = usePrimary ? host : (lan ?? host)
+    // Only the signed local configuration may bind different PCs to one Keychain item.
+    let credentialHost = profile["RDPCredentialHost"] as? String ?? host
+    let credentialAccount = profile["RDPCredentialAccount"] as? String ?? account
+    if arguments.contains("--check") {
+        print(destination, credentialHost)
+        return
+    }
+    var options = ["/v:" + destination, "/u:" + user, "/from-stdin:force",
         "/cert:fingerprint:sha256:" + fingerprint, "/sec:nla", "/f", "/size:2304x1440",
         "/scale-desktop:160", "/scale-device:100", "-dynamic-resolution", "/multitransport:udp",
-        "/gfx:AVC420,AVC444,thin-client:on", "/sound:sys:mac", "/audio-mode:0", "/microphone:sys:mac",
-        "/dvc:rdpecam,sys:avfoundation", "+clipboard", "/printer", "/smartcard",
+        "/gfx:AVC420,AVC444,thin-client:on", "/sound:sys:mac", "/audio-mode:0",
+        "+clipboard", "/printer", "/smartcard",
         "/log-level:INFO", "/log-filters:com.freerdp.codec:DEBUG"]
+    if !domain.isEmpty { options.append("/d:" + domain) }
+    if profile["RDPMicrophone"] as? Bool ?? true { options.append("/microphone:sys:mac") }
+    if profile["RDPCamera"] as? Bool ?? true { options.append("/dvc:rdpecam,sys:avfoundation") }
+    process.arguments = options
     let input = Pipe()
     let output = Pipe()
     process.standardInput = input
@@ -105,7 +131,7 @@ func run() throws {
     try Data().write(to: log, options: .atomic)
     let file = try FileHandle(forWritingTo: log)
     defer { file.closeFile() }
-    var secret = try password(domain + "\\" + user, host: host)
+    var secret = try password(credentialAccount, host: credentialHost)
     defer { secret.resetBytes(in: 0..<secret.count) }
     let display = CGMainDisplayID()
     let options = [kCGDisplayShowDuplicateLowResolutionModes as String: true] as CFDictionary
