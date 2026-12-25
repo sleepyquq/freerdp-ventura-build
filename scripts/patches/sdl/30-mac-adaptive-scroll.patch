@@ -1,0 +1,132 @@
+diff --git a/src/video/cocoa/NativeRDP_scroll_curve.h b/src/video/cocoa/NativeRDP_scroll_curve.h
+new file mode 100644
+index 0000000..0ed0585
+--- /dev/null
++++ b/src/video/cocoa/NativeRDP_scroll_curve.h
+@@ -0,0 +1,69 @@
++/* NativeRDP adaptive mapping of AppKit scroll events to wheel notches. */
++#ifndef NativeRDP_SCROLL_CURVE_H
++#define NativeRDP_SCROLL_CURVE_H
++
++#include <stdbool.h>
++#include <math.h>
++
++typedef struct NativeRDPScrollCurve
++{
++    double timestamp;
++    double speed;
++    double direct_gain;
++    double x;
++    double y;
++    bool active;
++    bool momentum;
++} NativeRDPScrollCurve;
++
++static inline double NativeRDP_ScrollGain(double speed)
++{
++    /* A gentle, bounded boost of the already processed AppKit deltas. */
++    const double fraction = fmin(1.0, fmax(0.0, (speed - 150.0) / 1050.0));
++    return 1.0 + 0.45 * fraction * fraction * (3.0 - 2.0 * fraction);
++}
++
++static inline double NativeRDP_ScrollCurveUpdate(NativeRDPScrollCurve *state,
++                                                double timestamp, double x, double y,
++                                                bool begin, bool momentum, bool cancel)
++{
++    if (cancel) {
++        *state = (NativeRDPScrollCurve){ 0 };
++        return 1.0;
++    }
++
++    const double elapsed = timestamp - state->timestamp;
++    const bool stale = !state->active || elapsed < 0.0 || elapsed > 0.20;
++    const bool reversal = (x * state->x + y * state->y) < 0.0;
++    const bool restart = stale || begin || (state->momentum && !momentum) || reversal;
++
++    if (momentum) {
++        /* macOS supplies its own decaying momentum events. Keep the direct
++           gesture's gain so the first inertial event is continuous, and never
++           generate extra scroll events or apply a second acceleration curve. */
++        const double gain = restart ? 1.0 : state->direct_gain;
++        *state = (NativeRDPScrollCurve){ timestamp, 0.0, gain, x, y, true, true };
++        return gain;
++    }
++
++    const double distance = fmax(fabs(x), fabs(y));
++    if (distance == 0.0) {
++        /* AppKit can send an empty end event immediately before momentum. */
++        if (begin || stale) {
++            *state = (NativeRDPScrollCurve){ timestamp, 0.0, 1.0, 0.0, 0.0, true, false };
++        } else {
++            state->timestamp = timestamp;
++        }
++        return 1.0;
++    }
++
++    const double dt = restart ? 1.0 / 60.0 : fmin(0.08, fmax(0.004, elapsed));
++    const double instantaneous = distance / dt;
++    const double alpha = dt / (0.035 + dt);
++    const double speed = restart ? instantaneous : state->speed + alpha * (instantaneous - state->speed);
++    const double gain = NativeRDP_ScrollGain(speed);
++    *state = (NativeRDPScrollCurve){ timestamp, speed, gain, x, y, true, false };
++    return gain;
++}
++
++#endif
+diff --git a/src/video/cocoa/SDL_cocoamouse.m b/src/video/cocoa/SDL_cocoamouse.m
+index 71314db..0eaae9d 100644
+--- a/src/video/cocoa/SDL_cocoamouse.m
++++ b/src/video/cocoa/SDL_cocoamouse.m
+@@ -24,6 +24,7 @@
+ 
+ #include "SDL_cocoamouse.h"
+ #include "SDL_cocoavideo.h"
++#include "NativeRDP_scroll_curve.h"
+ 
+ #include "../../events/SDL_mouse_c.h"
+ 
+@@ -556,11 +557,10 @@ void Cocoa_HandleMouseWheel(SDL_Window *window, NSEvent *event)
+     /* For discrete scroll events from conventional mice, always send a full tick.
+        For continuous scroll events from trackpads, send fractional deltas for smoother scrolling. */
+     if ([event hasPreciseScrollingDeltas]) {
+-        /* NativeRDP uses macOS display points for precise gestures. RDP consumes
+-           notches; a typical Windows Chromium notch scrolls 100 logical pixels.
+-           At 160% remote DPI on the 2x Retina display, that is 80 local points.
+-           Use AppKit's precise delta instead of its legacy wheel delta. */
+-        double points_per_notch = 80.0;
++        /* Precise AppKit events carry displacement and native momentum.
++           Use fractional notches, adding a bounded speed-dependent gain during
++           direct contact while preserving the native inertial event stream. */
++        double points_per_notch = 60.0;
+         const char *setting = SDL_GetHint("NATIVERDP_SCROLL_POINTS_PER_NOTCH");
+         if (setting && *setting) {
+             char *end = NULL;
+@@ -570,8 +570,26 @@ void Cocoa_HandleMouseWheel(SDL_Window *window, NSEvent *event)
+                 points_per_notch = parsed;
+             }
+         }
+-        x = -[event scrollingDeltaX] / points_per_notch;
+-        y = [event scrollingDeltaY] / points_per_notch;
++        static NativeRDPScrollCurve curve;
++        static SDL_WindowID scroll_window;
++        const SDL_WindowID window_id = window ? SDL_GetWindowID(window) : 0;
++        if (scroll_window != window_id) {
++            curve = (NativeRDPScrollCurve){ 0 };
++            scroll_window = window_id;
++        }
++        const NSEventPhase phase = [event phase];
++        const NSEventPhase momentum_phase = [event momentumPhase];
++        const bool cancelled = (phase & NSEventPhaseCancelled) || (momentum_phase & NSEventPhaseCancelled);
++        const bool momentum = momentum_phase != NSEventPhaseNone;
++        const double dx = -[event scrollingDeltaX];
++        const double dy = [event scrollingDeltaY];
++        const double gain = NativeRDP_ScrollCurveUpdate(&curve, [event timestamp], dx, dy,
++                                                        (phase & NSEventPhaseBegan) != 0, momentum, cancelled);
++        x = cancelled ? 0 : dx * gain / points_per_notch;
++        y = cancelled ? 0 : dy * gain / points_per_notch;
++        if (momentum_phase & NSEventPhaseEnded) {
++            curve = (NativeRDPScrollCurve){ 0 };
++        }
+     } else {
+         if (x > 0) {
+             x = SDL_ceil(x);

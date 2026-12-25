@@ -1,0 +1,19 @@
+diff --git a/src/video/cocoa/SDL_cocoamouse.m b/src/video/cocoa/SDL_cocoamouse.m
+index 0eaae9d..80c92bf 100644
+--- a/src/video/cocoa/SDL_cocoamouse.m
++++ b/src/video/cocoa/SDL_cocoamouse.m
+@@ -587,6 +587,14 @@ void Cocoa_HandleMouseWheel(SDL_Window *window, NSEvent *event)
+                                                         (phase & NSEventPhaseBegan) != 0, momentum, cancelled);
+         x = cancelled ? 0 : dx * gain / points_per_notch;
+         y = cancelled ? 0 : dy * gain / points_per_notch;
++        /* Opt-in bounded timing/rotation telemetry. No locations, keys, or
++           window labels are recorded. The normal launcher keeps it disabled. */
++        static unsigned int trace_count;
++        if (trace_count < 1800 && SDL_GetHintBoolean("NATIVERDP_SCROLL_TRACE", false)) {
++            ++trace_count;
++            SDL_Log("NativeRDP_SCROLL t=%.6f phase=%u momentum=%u dx=%.4f dy=%.4f gain=%.3f x=%.5f y=%.5f", [event timestamp],
++                    (unsigned int)phase, (unsigned int)momentum_phase, dx, dy, gain, (double)x, (double)y);
++        }
+         if (momentum_phase & NSEventPhaseEnded) {
+             curve = (NativeRDPScrollCurve){ 0 };
+         }

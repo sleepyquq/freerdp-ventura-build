@@ -36,13 +36,16 @@ The optional `scripts/native-rdp` launcher can be placed beside the extracted `F
 | `freerdp/90-nv12-default-and-memory-stats` | NV12 is the default, `FREERDP_VT_NV12=0` goes back to I420. The statistics show the footprint and what malloc uses and holds. |
 | `sdl/10-metal-staging-pool` | SDL's Metal renderer places the texture updates of a frame in one of at most two reused staging buffers. |
 | `sdl/20-mac-precise-scroll` | On macOS, converts AppKit precise scroll deltas into fractional RDP notches. Discrete mouse wheels retain upstream behavior. |
+| `sdl/30-mac-adaptive-scroll` | Adds a bounded speed-sensitive gain during contact, preserves native momentum, and resets on new gestures and cancellation. |
 
-The trackpad patch maps 80 local display points to one RDP wheel notch by
-default, matching typical Chromium scroll distance at 160% remote desktop
-scale on a 2x Retina display. Set `NATIVERDP_SCROLL_POINTS_PER_NOTCH` to a
-number from 20 through 400 before launch to adjust the continuous gesture
-distance. Larger values scroll less. Windows application wheel handling,
-local momentum preferences and remote DPI can affect the observed distance.
+The adaptive trackpad patch uses 60 local display points per RDP wheel notch
+at the low-speed gain of 1.0. The gain increases smoothly up to 1.45 as the
+delta-derived velocity rises from 150 to 1200 points/second. It uses AppKit's
+own decaying momentum events with the preceding gesture gain, without
+synthesizing momentum. A new gesture, inactivity, reversal or cancellation
+resets the curve. Set `NATIVERDP_SCROLL_POINTS_PER_NOTCH` to a number from 20
+through 400 before launch to tune the base distance. Larger values scroll
+less. Windows application wheel handling and remote DPI affect the result.
 The isolated SDL workflow builds the pinned SDL revision with the Metal and
 trackpad patches for existing candidate clients.
 
