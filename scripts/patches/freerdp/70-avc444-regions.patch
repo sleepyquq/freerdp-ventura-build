@@ -183,7 +183,7 @@ index 2875452..1cc1cc7 100644
  	if ((luma > 0) || (aux > 0))
  		*picture = TRUE;
 diff --git a/libfreerdp/codec/yuv.c b/libfreerdp/codec/yuv.c
-index 31c0b56..bd89318 100644
+index 31c0b56..052b32f 100644
 --- a/libfreerdp/codec/yuv.c
 +++ b/libfreerdp/codec/yuv.c
 @@ -1,6 +1,7 @@
@@ -202,7 +202,7 @@ index 31c0b56..bd89318 100644
  
  #include "yuv_internal.h"
  
-@@ -61,6 +63,37 @@ typedef struct
+@@ -61,6 +63,38 @@ typedef struct
  	UINT32 iStride[3];
  } YUV_ENCODE_WORK_PARAM;
  
@@ -235,12 +235,13 @@ index 31c0b56..bd89318 100644
 +	size_t shares; /* how many there are, next is the first one nobody took */
 +	volatile LONG next;
 +	volatile LONG failed;
++	volatile LONG helping; /* helpers that may still use the job */
 +} YUV_REGION_JOB;
 +
  struct S_YUV_CONTEXT
  {
  	UINT32 width, height;
-@@ -73,8 +106,27 @@ struct S_YUV_CONTEXT
+@@ -73,8 +107,27 @@ struct S_YUV_CONTEXT
  	YUV_ENCODE_WORK_PARAM* work_enc_params;
  	YUV_PROCESS_WORK_PARAM* work_dec_params;
  	YUV_COMBINE_WORK_PARAM* work_combined_params;
@@ -268,7 +269,7 @@ index 31c0b56..bd89318 100644
  WINPR_ATTR_NODISCARD
  static inline BOOL avc420_yuv_to_rgb(const BYTE* WINPR_RESTRICT pYUVData[3],
                                       const UINT32 iStride[3],
-@@ -310,6 +362,8 @@ BOOL yuv_context_reset(YUV_CONTEXT* WINPR_RESTRICT context, UINT32 width, UINT32
+@@ -310,6 +363,8 @@ BOOL yuv_context_reset(YUV_CONTEXT* WINPR_RESTRICT context, UINT32 width, UINT32
  		context->work_objects = (PTP_WORK*)wtmp;
  		context->work_object_count = WINPR_ASSERTING_INT_CAST(uint32_t, count);
  	}
@@ -277,7 +278,7 @@ index 31c0b56..bd89318 100644
  	rc = TRUE;
  fail:
  	return rc;
-@@ -340,6 +394,7 @@ void yuv_context_free(YUV_CONTEXT* context)
+@@ -340,6 +395,7 @@ void yuv_context_free(YUV_CONTEXT* context)
  {
  	if (!context)
  		return;
@@ -285,7 +286,7 @@ index 31c0b56..bd89318 100644
  	if (context->useThreads)
  	{
  		winpr_aligned_free((void*)context->work_objects);
-@@ -847,6 +902,21 @@ static BOOL yuv444_decode(YUV_CONTEXT* WINPR_RESTRICT context, BYTE type,
+@@ -847,6 +903,21 @@ static BOOL yuv444_decode(YUV_CONTEXT* WINPR_RESTRICT context, BYTE type,
  	WINPR_ASSERT(dest);
  	WINPR_ASSERT(regionRects || (numRegionRects == 0));
  
@@ -307,7 +308,7 @@ index 31c0b56..bd89318 100644
  	if (!yuv444_context_combine(context, type, pYUVData, iStride, nv12, pYUVDstData, iDstStride,
  	                            regionRects, numRegionRects))
  		return FALSE;
-@@ -907,6 +977,380 @@ BOOL yuv420_context_decode_nv12(YUV_CONTEXT* WINPR_RESTRICT context,
+@@ -907,6 +978,387 @@ BOOL yuv420_context_decode_nv12(YUV_CONTEXT* WINPR_RESTRICT context,
  	                   dest, nDstStep, regionRects, numRegionRects);
  }
  
@@ -618,6 +619,9 @@ index 31c0b56..bd89318 100644
 +	YUV_CONTEXT* yuv = context;
 +	WINPR_ASSERT(yuv);
 +	yuv_process_shares(yuv);
++	const LONG helping = InterlockedDecrement(&yuv->job.helping);
++	WINPR_ASSERT(helping >= 0);
++	WINPR_UNUSED(helping);
 +}
 +
 +BOOL yuv444_region_process(YUV_CONTEXT* WINPR_RESTRICT context, YUV_REGION region,
@@ -677,12 +681,16 @@ index 31c0b56..bd89318 100644
 +	job->failed = 0;
 +
 +	const size_t helpers = MIN(threads, count) - 1;
++	job->helping = (LONG)helpers;
 +	for (size_t x = 0; x < helpers; x++)
 +		SubmitThreadpoolWork(context->helpers[x]);
 +	yuv_process_shares(context);
 +	for (size_t x = 0; x < helpers; x++)
 +		WaitForThreadpoolWorkCallbacks(context->helpers[x], FALSE);
-+	return job->failed == 0;
++	/* That waits for all work of the pool, the counter says that ours is done. */
++	while (InterlockedCompareExchange(&job->helping, 0, 0) > 0)
++		Sleep(0);
++	return InterlockedCompareExchange(&job->failed, 0, 0) == 0;
 +}
 +
  static void CALLBACK yuv420_encode_work_callback(PTP_CALLBACK_INSTANCE instance, void* context,
