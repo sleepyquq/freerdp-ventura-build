@@ -1,5 +1,5 @@
 diff --git a/channels/rdpgfx/client/rdpgfx_main.c b/channels/rdpgfx/client/rdpgfx_main.c
-index ed1cc51..ece6d13 100644
+index ed1cc51..7bb86b1 100644
 --- a/channels/rdpgfx/client/rdpgfx_main.c
 +++ b/channels/rdpgfx/client/rdpgfx_main.c
 @@ -2890,7 +2890,7 @@ static UINT rdpgfx_recv_pdu(GENERIC_CHANNEL_CALLBACK* callback, wStream* data)
@@ -11,7 +11,7 @@ index ed1cc51..ece6d13 100644
  {
  	UINT32 DstSize = 0;
  	BYTE* pDstData = nullptr;
-@@ -2935,6 +2935,115 @@ static UINT rdpgfx_on_data_received(IWTSVirtualChannelCallback* pChannelCallback
+@@ -2935,6 +2935,121 @@ static UINT rdpgfx_on_data_received(IWTSVirtualChannelCallback* pChannelCallback
  	return error;
  }
  
@@ -29,8 +29,8 @@ index ed1cc51..ece6d13 100644
 +	{
 +		wStream* data = (wStream*)message.wParam;
 +
-+		/* After an error the channel is about to be closed. After a disconnect nobody waits for
-+		 * the pictures still queued. */
++		/* After an error the session is about to end. After a disconnect nobody waits for the
++		 * pictures still queued. */
 +		if ((InterlockedCompareExchange(&gfx->workerError, 0, 0) == CHANNEL_RC_OK) &&
 +		    !freerdp_shall_disconnect_context(gfx->rdpcontext))
 +		{
@@ -41,6 +41,12 @@ index ed1cc51..ece6d13 100644
 +				const LONG previous = InterlockedExchange(&gfx->workerError, (LONG)error);
 +				WINPR_ASSERT(previous == CHANNEL_RC_OK);
 +				WINPR_UNUSED(previous);
++
++				/* The next PDU would report it, but there may be none: the server waits for the
++				 * pictures it sent to be acknowledged. Without this the last picture stays. */
++				if (!freerdp_shall_disconnect_context(gfx->rdpcontext))
++					setChannelError(gfx->rdpcontext, error,
++					                "the graphics channel failed to process a PDU");
 +			}
 +		}
 +		Stream_Release(data);
@@ -127,7 +133,7 @@ index ed1cc51..ece6d13 100644
  /**
   * Function description
   *
-@@ -2967,6 +3076,9 @@ static UINT rdpgfx_on_open(IWTSVirtualChannelCallback* pChannelCallback)
+@@ -2967,6 +3082,9 @@ static UINT rdpgfx_on_open(IWTSVirtualChannelCallback* pChannelCallback)
  			ctx->decoderBackend[x] = nullptr;
  	}
  
@@ -137,7 +143,7 @@ index ed1cc51..ece6d13 100644
  	if (do_caps_advertise)
  		error = rdpgfx_send_supported_caps(callback);
  
-@@ -3012,6 +3124,7 @@ static UINT rdpgfx_on_close(IWTSVirtualChannelCallback* pChannelCallback)
+@@ -3012,6 +3130,7 @@ static UINT rdpgfx_on_close(IWTSVirtualChannelCallback* pChannelCallback)
  	RdpgfxClientContext* context = gfx->context;
  
  	WLog_Print(gfx->base.log, WLOG_DEBUG, "OnClose");
@@ -145,7 +151,7 @@ index ed1cc51..ece6d13 100644
  	error = rdpgfx_save_persistent_cache(gfx);
  
  	if (error)
-@@ -3058,6 +3171,7 @@ static void terminate_plugin_cb(GENERIC_DYNVC_PLUGIN* base)
+@@ -3058,6 +3177,7 @@ static void terminate_plugin_cb(GENERIC_DYNVC_PLUGIN* base)
  	RdpgfxClientContext* context = gfx->context;
  
  	WLog_Print(gfx->base.log, WLOG_DEBUG, "Terminated");
@@ -196,10 +202,10 @@ index f270ccc..7b9c061 100644
 +set_property(TARGET TestRdpgfxWorker PROPERTY FOLDER "FreeRDP/Channels/Test")
 diff --git a/channels/rdpgfx/client/test/TestRdpgfxWorker.c b/channels/rdpgfx/client/test/TestRdpgfxWorker.c
 new file mode 100644
-index 0000000..7fcffd8
+index 0000000..87e69cc
 --- /dev/null
 +++ b/channels/rdpgfx/client/test/TestRdpgfxWorker.c
-@@ -0,0 +1,304 @@
+@@ -0,0 +1,307 @@
 +/**
 + * FreeRDP: A Remote Desktop Protocol Implementation
 + * Tests that slow pictures do not block the thread all dynamic channels share
@@ -422,23 +428,25 @@ index 0000000..7fcffd8
 +	return TRUE;
 +}
 +
-+static BOOL test_error(test_channel_manager* mgr, IWTSVirtualChannel* channel)
++static BOOL test_error(test_channel_manager* mgr, IWTSVirtualChannel* channel, rdpContext* context)
 +{
 +	IWTSVirtualChannelCallback* callback = open_channel(mgr, channel);
 +	EXPECT(callback, "open the channel");
++	EXPECT(checkChannelErrorEvent(context), "no error before");
 +	result.failAt = 3;
 +
-+	/* the error shows with a later frame, on a busy machine much later */
-+	UINT rc = CHANNEL_RC_OK;
-+	const UINT64 start = GetTickCount64();
-+	for (UINT32 x = 1; (rc == CHANNEL_RC_OK) && (GetTickCount64() - start < 20000); x++)
-+	{
-+		rc = send_frame(callback, x);
-+		Sleep(5);
-+	}
-+	EXPECT(rc == ERROR_INTERNAL_ERROR, "the error is reported, which closes the channel");
++	/* the server stops after the frame that fails: the session has to learn of it all the same */
++	for (UINT32 x = 1; x <= 3; x++)
++		EXPECT(send_frame(callback, x) == CHANNEL_RC_OK, "send a frame");
++	EXPECT(WaitForSingleObject(getChannelErrorEventHandle(context), 20000) == WAIT_OBJECT_0,
++	       "the error is reported without another PDU");
++	EXPECT(getChannelError(context) == ERROR_INTERNAL_ERROR, "it is the error of the frame");
++	EXPECT(!checkChannelErrorEvent(context), "which ends the session");
++
++	EXPECT(send_frame(callback, 4) == ERROR_INTERNAL_ERROR, "a later PDU closes the channel");
 +	EXPECT(callback->OnClose(callback) == CHANNEL_RC_OK, "close");
 +	EXPECT(result.frameCount == 3, "nothing is processed after an error");
++	clearChannelError(context);
 +	return TRUE;
 +}
 +
@@ -452,6 +460,7 @@ index 0000000..7fcffd8
 +	EXPECT(freerdp_abort_connect_context(context), "disconnect");
 +	EXPECT(callback->OnClose(callback) == CHANNEL_RC_OK, "close");
 +	EXPECT(result.frameCount < FRAMES, "a disconnect does not wait for the backlog");
++	EXPECT(checkChannelErrorEvent(context), "a disconnect is no error");
 +	return TRUE;
 +}
 +
@@ -488,7 +497,7 @@ index 0000000..7fcffd8
 +	((RdpgfxClientContext*)ep.plugin->pInterface)->EndFrame = test_end_frame;
 +
 +	/* the same plugin is opened again after each close */
-+	rc = test_channel(&mgr, &channel, TRUE) && test_error(&mgr, &channel) &&
++	rc = test_channel(&mgr, &channel, TRUE) && test_error(&mgr, &channel, context) &&
 +	     test_channel(&mgr, &channel, TRUE);
 +	rc = rc &&
 +	     freerdp_settings_set_bool(context->settings, FreeRDP_SynchronousDynamicChannels, TRUE) &&

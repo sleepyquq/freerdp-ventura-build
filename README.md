@@ -30,7 +30,7 @@ The optional `scripts/native-rdp` launcher can be placed beside the extracted `F
 | `freerdp/30-avc444-convert-once` | A frame with a luma and a chroma picture is converted to RGB once instead of twice. |
 | `freerdp/40-sdl-frame-exchange` | Two desktop copies, so the UI uploads and presents without blocking the decoder. Updates far apart are uploaded separately. A 1:1 window skips one full screen render pass. |
 | `freerdp/50-videotoolbox-nv12-option` | Can take the decoder's NV12 output without a conversion to I420. |
-| `freerdp/60-graphics-thread` | Pictures are decoded on their own thread. Before, sound packets waited behind them on the thread all dynamic channels share. |
+| `freerdp/60-graphics-thread` | Pictures are decoded on their own thread. Before, sound packets waited behind them on the thread all dynamic channels share. An error there ends the session at once. |
 | `freerdp/70-avc444-regions` | A server describes an update by up to thousands of rectangles, for example under scrolling text. They are joined first, then merged and converted in one pass by a few threads. Narrow blocks no longer use the slow masked stores. |
 | `freerdp/80-decoder-pool-and-queue-stats` | Objects the decoder autoreleases are freed after each picture. The statistics show the graphics queue and the pieces of each update, the log shows I420 or NV12. |
 | `freerdp/90-nv12-default-and-memory-stats` | NV12 is the default, `FREERDP_VT_NV12=0` goes back to I420. The statistics show the footprint and what malloc uses and holds. |
@@ -48,8 +48,8 @@ To see what a gesture consists of, set `NATIVERDP_SCROLL_TRACE` to the absolute 
 time, phase, distance and notches of the first 4000 scroll events, and nothing about the pointer,
 windows or keys.
 
-The isolated SDL workflow builds the pinned SDL revision with the Metal and
-trackpad patches for existing candidate clients.
+Always install a complete package. An installed client whose SDL library alone was replaced showed only
+the top left part of the desktop.
 
 Run the workflow with the variant `candidate` for all patches, or `baseline` for the snapshot with the timing summary only. The candidate build runs `tests/run.sh` first and publishes nothing if a test fails. The dependencies are kept between builds, so only the first build after a change to them takes about 20 minutes.
 

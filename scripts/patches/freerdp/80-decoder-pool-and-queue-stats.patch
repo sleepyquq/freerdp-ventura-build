@@ -1,5 +1,5 @@
 diff --git a/channels/rdpgfx/client/rdpgfx_main.c b/channels/rdpgfx/client/rdpgfx_main.c
-index ece6d13..f06e6c9 100644
+index 7bb86b1..2853907 100644
 --- a/channels/rdpgfx/client/rdpgfx_main.c
 +++ b/channels/rdpgfx/client/rdpgfx_main.c
 @@ -40,6 +40,8 @@
@@ -20,9 +20,9 @@ index ece6d13..f06e6c9 100644
 +		WINPR_ASSERT(bytes >= 0);
 +		WINPR_UNUSED(bytes);
  
- 		/* After an error the channel is about to be closed. After a disconnect nobody waits for
- 		 * the pictures still queued. */
-@@ -2994,6 +3000,7 @@ static BOOL rdpgfx_worker_start(RDPGFX_PLUGIN* gfx)
+ 		/* After an error the session is about to end. After a disconnect nobody waits for the
+ 		 * pictures still queued. */
+@@ -3000,6 +3006,7 @@ static BOOL rdpgfx_worker_start(RDPGFX_PLUGIN* gfx)
  
  	rdpgfx_worker_stop(gfx);
  	gfx->workerError = CHANNEL_RC_OK;
@@ -30,7 +30,7 @@ index ece6d13..f06e6c9 100644
  	if (freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_SynchronousDynamicChannels))
  		return TRUE;
  
-@@ -3036,8 +3043,13 @@ static UINT rdpgfx_on_data_received(IWTSVirtualChannelCallback* pChannelCallback
+@@ -3042,8 +3049,13 @@ static UINT rdpgfx_on_data_received(IWTSVirtualChannelCallback* pChannelCallback
  	Stream_Copy(data, copy, length);
  	Stream_SealLength(copy);
  	Stream_ResetPosition(copy);
