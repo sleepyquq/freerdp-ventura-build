@@ -20,6 +20,7 @@ module Display
   extern 'size_t CGDisplayModeGetPixelWidth(void*)'
   extern 'size_t CGDisplayModeGetPixelHeight(void*)'
   extern 'unsigned int CGDisplayModeGetIODisplayModeID(void*)'
+  extern 'char CGDisplayModeIsUsableForDesktopGUI(void*)'
   extern 'int CGDisplaySetDisplayMode(unsigned int, void*, void*)'
   extern 'void* CFDictionaryCreateMutable(void*, long, void*, void*)'
   extern 'void CFDictionarySetValue(void*, void*, void*)'
@@ -43,7 +44,7 @@ current = Display.CGDisplayCopyDisplayMode(display)
 abort 'Cannot read the current display mode.' if current.to_i == 0
 current_id = Display.CGDisplayModeGetIODisplayModeID(current)
 if ARGV[0] == 'current'
-  puts current_id
+  puts [current_id, *geometry(current)].join(':')
   Display.CFRelease(current)
   exit
 end
@@ -59,11 +60,13 @@ abort 'Cannot enumerate display modes.' if modes.to_i == 0
 selected = nil
 Display.CFArrayGetCount(modes).times do |i|
   mode = Display.CFArrayGetValueAtIndex(modes, i)
+  next if Display.CGDisplayModeIsUsableForDesktopGUI(mode) == 0
   if ARGV[0] == 'set-id'
-    selected = mode if Display.CGDisplayModeGetIODisplayModeID(mode) == Integer(ARGV[1])
+    selected = mode if [Display.CGDisplayModeGetIODisplayModeID(mode), *geometry(mode)].join(':') == ARGV[1]
   elsif geometry(mode) == [1152, 720, 2304, 1440]
     selected = mode
   end
+  break if selected
 end
 abort 'Requested display mode is unavailable.' unless selected
 if ARGV[0] == 'show'
@@ -107,4 +110,4 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 display_mode set-native
 "$client" "/v:$host" /f /size:2304x1440 "/scale-desktop:$scale" /scale-device:100 \
-    /multitransport:udp -dynamic-resolution "$@"
+    /multitransport:udp -dynamic-resolution /gfx:AVC420,AVC444,thin-client:on "$@"

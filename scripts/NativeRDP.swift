@@ -53,7 +53,8 @@ func record(_ stream: FileHandle, into file: FileHandle) {
     let markers = ["VideoToolbox H.264 decoder: hardware", "VideoToolbox H.264 decoder: software",
                    "VideoToolbox H.264 session creation failed", "Loaded avfoundation HAL for ecam",
                    "First camera sample", "Microphone access denied", "Camera access denied",
-                   "Audio Format", "Loaded mac backend", "Loaded mac subsystem",
+                   "Audio Format", "Loaded mac backend for rdpsnd", "Loaded mac backend for audin",
+                   "AVC not disabled by server", "AVC disabled by server", "Created renderer: metal",
                    "ERRCONNECT_LOGON_FAILURE", "ERRCONNECT_CONNECT_FAILED", "ERRCONNECT_TLS_CONNECT_FAILED",
                    "ERRCONNECT_AUTHENTICATION_FAILED", "ERRCONNECT_PASSWORD_EXPIRED",
                    "Update size to 2304x1440", "Update size to 2880x1800",
@@ -89,7 +90,7 @@ func run() throws {
     process.arguments = ["/v:" + host, "/u:" + user, "/d:" + domain, "/from-stdin:force",
         "/cert:fingerprint:sha256:" + fingerprint, "/sec:nla", "/f", "/size:2304x1440",
         "/scale-desktop:160", "/scale-device:100", "-dynamic-resolution", "/multitransport:udp",
-        "/gfx:AVC420,AVC444", "/sound:sys:mac", "/audio-mode:0", "/microphone:sys:mac",
+        "/gfx:AVC420,AVC444,thin-client:on", "/sound:sys:mac", "/audio-mode:0", "/microphone:sys:mac",
         "/dvc:rdpecam,sys:avfoundation", "+clipboard", "/printer", "/smartcard",
         "/log-level:INFO", "/log-filters:com.freerdp.codec:DEBUG"]
     let input = Pipe()
@@ -122,8 +123,17 @@ func run() throws {
     try input.fileHandleForWriting.write(contentsOf: secret)
     input.fileHandleForWriting.closeFile()
     secret.resetBytes(in: 0..<secret.count)
-    record(output.fileHandleForReading, into: file)
+    let logger = DispatchGroup()
+    logger.enter()
+    DispatchQueue.global(qos: .utility).async {
+        record(output.fileHandleForReading, into: file)
+        logger.leave()
+    }
+    while process.isRunning {
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.5))
+    }
     process.waitUntilExit()
+    logger.wait()
     file.write(Data("exit \(process.terminationStatus)\n".utf8))
     if process.terminationStatus != 0 && process.terminationStatus != 1 &&
         process.terminationStatus != 2 && process.terminationStatus != 11 && process.terminationStatus != 12 {
