@@ -1,0 +1,25 @@
+name: Cursor after the Dock
+on:
+  push:
+    branches: ['claude/**']
+    paths: [.github/workflows/diagnose.yml]
+permissions:
+  contents: read
+jobs:
+  cursor:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 -b release-3.2.28 https://github.com/libsdl-org/SDL.git SDL
+          for patch in scripts/patches/sdl/*.patch tests/cursor-trial.patch; do git -C SDL apply "$PWD/$patch"; done
+          cmake -GNinja -S SDL -B b -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_CAMERA=OFF -DSDL_JOYSTICK=OFF -DSDL_HAPTIC=OFF -DSDL_HIDAPI=OFF > /dev/null
+          cmake --build b > b.log 2>&1 || { tail -40 b.log; exit 1; }
+          clang -fobjc-arc -Wno-deprecated-declarations tests/mac_cursor.m -O2 -I SDL/include -L b -lSDL3 "-Wl,-rpath,$PWD/b" -framework AppKit -framework CoreGraphics -o cursor
+          for trial in 0 1 2 3; do echo "== trial $trial"; CURSOR_TRIAL=$trial ./cursor report || echo "exit $?"; done
+          for trial in 0 1 2 3; do echo "== again $trial"; CURSOR_TRIAL=$trial ./cursor report || echo "exit $?"; done
+          defaults read com.apple.dock autohide 2>/dev/null || echo "Dock not hidden"
