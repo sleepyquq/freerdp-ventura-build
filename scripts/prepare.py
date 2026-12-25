@@ -59,8 +59,9 @@ flags = [
 script = replace_once(script, "-DWITH_PLATFORM_SERVER=OFF", " \\\n  ".join(flags))
 if candidate:
     clone = "https://github.com/libsdl-org/SDL.git\n"
-    patch = repository / "scripts/patches/sdl/10-metal-staging-pool.patch"
-    script = replace_once(script, clone, f"{clone}    git -C SDL apply {shlex.quote(str(patch))}\n")
+    patches = sorted((repository / "scripts/patches/sdl").glob("*.patch"))
+    commands = "".join(f"    git -C SDL apply {shlex.quote(str(patch))}\n" for patch in patches)
+    script = replace_once(script, clone, f"{clone}{commands}")
     # Build and run the tests against the same dependencies, before the bundler moves them. The
     # tests need internal symbols, so the shipped libraries come from their own build.
     configure = re.search(r"^cmake -GNinja -Bfreerdp .*?(?=^\n?cmake --build freerdp$)", script,
