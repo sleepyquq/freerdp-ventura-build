@@ -14,6 +14,60 @@ A reproducible, patched FreeRDP SDL3 build for older Intel Macs, especially the 
 
 The v1.2.0 client was tested on one Intel Ventura MacBook with a Windows host: display, trackpad, cursor and audio worked, and bidirectional PDF/PNG file transfers passed content-integrity checks. Hardware decoding, UDP, performance and display scaling depend on the host and session. Other Mac models, Apple Silicon and a fresh-system one-step installation have not been validated by this test.
 
+## Compared with other clients
+
+This project started on a 12-inch MacBook because its owner was not happy with Windows App there. FreeRDP was the
+next try, but it left blocks of old pictures on the screen and scrolled badly. The patches here came from that.
+
+| | This build | FreeRDP 3.35.0 without the patches | Microsoft Windows App |
+|---|---|---|---|
+| macOS 13 on Intel | Yes, prebuilt | Yes, if you build it | [Version 11.4.6 requires macOS 15](https://apps.apple.com/us/app/windows-app/id1295203466?mt=12). An older version on macOS 13 [keeps working without updates](https://learn.microsoft.com/en-us/windows-app/whats-new?tabs=macos). |
+| How to use it | Command line, or the optional launcher | Command line | Graphical, with saved PCs, Azure Virtual Desktop and Windows 365 |
+| Support | Personal project, tested on one Mac | FreeRDP project | Microsoft |
+| UDP | Yes, experimental | Needs the build option `WITH_RDPEUDP`, off by default | Turned on in version 11.3.3, but the connection stayed on TCP with the tested host |
+| Picture updates | The window only shows finished updates | The window can read an update that is still being drawn | Not tested |
+| Vertical sync on macOS | On | Not requested | Not tested |
+| Trackpad momentum | On | Off, the default of SDL. `SDL_MAC_SCROLL_MOMENTUM=1` turns it on. | Not tested |
+| Paste a Mac screenshot as a picture | Yes | Needs the build option `WINPR_UTILS_IMAGE_PNG`, off by default | Not tested |
+
+**Which one to use:** Windows App is the simpler choice on a Mac that runs its current version. This build is for
+Macs that cannot. The 12-inch MacBook is one of them: it is not on Apple's list for [macOS 14](https://support.apple.com/en-us/105113).
+
+### Measurements
+
+An early build of this project against a later one, on the 12-inch MacBook (Core m3, 2304 × 1440, AVC444, UDP),
+with the same generated scene of scrolling comments at 30 frames per second:
+
+| | Early build `e263de5` | Later build `8673001` |
+|---|---:|---:|
+| AVC444 conversion, average | 15.1 ms | 2.9 ms |
+| H.264 decoding, average | 14.6 ms | 10.6 ms |
+| Client CPU, 100% is one logical core | 117% | 93% |
+| Frames the host sent | 26.0 per second | 29.6 per second |
+| Resident memory at the end of the test | 247 MiB | 194 MiB |
+
+Each column is one run with the default settings of that build. The power and temperature of the processor did not
+drop. The early build already had several of the patches below, so this is **not** a comparison with unpatched FreeRDP.
+The [first](https://github.com/sleepyquq/freerdp-ventura-build/issues/1#issuecomment-8061677239)
+and the [later](https://github.com/sleepyquq/freerdp-ventura-build/issues/1#issuecomment-8064528913) results have the details, in Chinese.
+
+Against unpatched FreeRDP there is one synthetic test, without a real connection: when the window was made to draw in the
+middle of an update, the unpatched code [showed a mixed picture](https://github.com/sleepyquq/freerdp-ventura-build/issues/1) in 100 of 100 tries, the patched code in none.
+
+**Windows App 11.3.3** was recorded on the same MacBook on 25 December 2026, during ordinary use, with a remote
+desktop of mostly 2880 × 1800 over TCP:
+
+| | Client CPU, average | Resident memory | Frames the host sent | Round trip |
+|---|---:|---:|---:|---:|
+| About 64 seconds, on mains power | 29% | 357 MiB | not recorded | not recorded |
+| About 50 seconds, on battery | 31% | not recorded | 31.4 per second | 6 to 11 ms |
+| Reconnected with UDP turned on, stayed on TCP | not recorded | not recorded | 30.0 per second | 30 ms on average |
+
+Do not compare these numbers with the table above: the work, the number of pixels and the connection were all
+different. They do not show that this build is faster or uses less CPU than Windows App. The three clients have not been
+measured under the same conditions yet. [Issue 6](https://github.com/sleepyquq/freerdp-ventura-build/issues/6) has all
+records and a plan for that test, in Chinese.
+
 ## Choose your setup
 
 - **Use the general FreeRDP build:** follow the build workflow and SDL command-line instructions below. This does not require the personal launcher or AWDL service.
