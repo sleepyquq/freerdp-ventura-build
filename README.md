@@ -54,8 +54,8 @@ and the [later](https://github.com/sleepyquq/freerdp-ventura-build/issues/1#issu
 Against unpatched FreeRDP there is one synthetic test, without a real connection: when the window was made to draw in the
 middle of an update, the unpatched code [showed a mixed picture](https://github.com/sleepyquq/freerdp-ventura-build/issues/1) in 100 of 100 tries, the patched code in none.
 
-**Windows App 11.3.3** was recorded on the same MacBook during ordinary use, before this project, with a remote desktop
-of 2880 × 1800 over TCP:
+**Windows App 11.3.3** was recorded on the same MacBook on 25 December 2026, during ordinary use, with a remote
+desktop of mostly 2880 × 1800 over TCP:
 
 | | Client CPU, average | Resident memory | Frames the host sent | Round trip |
 |---|---:|---:|---:|---:|
